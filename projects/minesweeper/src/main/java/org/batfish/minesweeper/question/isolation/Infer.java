@@ -1,23 +1,24 @@
 package org.batfish.minesweeper.question.isolation;
 
+import com.google.common.annotations.VisibleForTesting;
 import net.sf.javabdd.BDD;
 import net.sf.javabdd.BDDFactory;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.batfish.datamodel.Bgpv4Route;
-import org.batfish.datamodel.Ip;
 import org.batfish.datamodel.PrefixRange;
 import org.batfish.datamodel.PrefixSpace;
-import org.batfish.datamodel.RoutingProtocol;
 import org.batfish.datamodel.routing_policy.RoutingPolicy;
 import org.batfish.minesweeper.bdd.BDDRoute;
 import org.batfish.minesweeper.bdd.TransferBDD;
 import org.batfish.minesweeper.bdd.TransferReturn;
 import org.batfish.minesweeper.question.reachability.Path;
+import org.batfish.minesweeper.question.verificationutilities.BgpSteps;
 import org.batfish.minesweeper.question.verificationutilities.Edge;
 import org.batfish.minesweeper.question.verificationutilities.Invariant;
 import org.batfish.minesweeper.question.verificationutilities.Location;
 import org.batfish.minesweeper.question.verificationutilities.Node;
+import org.batfish.minesweeper.question.verificationutilities.RouteStep;
 import org.batfish.minesweeper.utils.Tuple;
 
 import javax.annotation.Nonnull;
@@ -56,6 +57,18 @@ public class Infer {
   private final Map<Location, Invariant> inferred = new HashMap<>();
 
   private final Map<Tuple<String,RoutingPolicy>, List<TransferReturn>> computedPathsCache = new HashMap<>();
+
+  /// BGP's own processing of routes over each session, and the steps built from it, per edge
+  private final BgpSteps bgpSteps;
+  private final Map<Edge, RouteStep> sendSteps = new HashMap<>();
+  private final Map<Edge, RouteStep> sentProtocolSteps = new HashMap<>();
+  private final Map<Edge, List<RouteStep>> postExportSteps = new HashMap<>();
+  private final Map<Edge, RouteStep> receiveSteps = new HashMap<>();
+
+  /// Whether to compute care sets (see useCareSets), and the care set at each location reachable
+  /// from the checked assumptions once computed
+  private boolean careSetsWanted = false;
+  private @Nullable Map<Location, BDD> careSets = null;
 
   /// The restriction to the prefixes of interest, if any (see restrictToPrefix)
   private @Nullable PrefixRestriction prefixRestriction = null;
@@ -99,6 +112,7 @@ public class Infer {
   public Infer(
       @Nonnull Path.Context context, @Nonnull Map<String, Node> nodes, @Nonnull Set<Edge> edges) {
     this.tbdd = context.tbdd();
+    this.bgpSteps = new BgpSteps(this.tbdd);
     this.imports = context.imports();
     this.exports = context.exports();
     this.checkedAssumptions = context.checkedAssumptions();
@@ -180,13 +194,16 @@ public class Infer {
     for (Location location : targets.keySet()) {
       // we don't expect the target to be in the inferred map
       assert !inferred.containsKey(location);
-      inferred.putIfAbsent(location, restricted(this.targets.get(location).copy()));
+      inferred.putIfAbsent(
+          location, restricted(freeOutsideCare(location, this.targets.get(location).copy())));
       working.add(location);
     }
     for (Location location : enforcedAssumptions.keySet()) {
       if (location instanceof Edge edge && !edge.hasDstNode()) {
         assert !inferred.containsKey(location);
-        inferred.putIfAbsent(location, restricted(this.enforcedAssumptions.get(location).copy()));
+        inferred.putIfAbsent(
+            location,
+            restricted(freeOutsideCare(location, this.enforcedAssumptions.get(location).copy())));
         working.add(location);
       }
     }
@@ -206,114 +223,77 @@ public class Infer {
     return restricted(post.weakestPrecondition(policy, true, computedPathsCache));
   }
 
-  /// Weakens the given requirement on routes received over the edge to allow routes whose AS path
-  /// contains the receiver's AS for the session, which BGP's loop detection drops before the
-  /// import policy, unless the session allows them (allowas-in). As in Batfish, the check looks
-  /// at every segment of the AS path, including confederation segments: within a confederation the
-  /// receiver's AS for the session is its member AS, which other members add as a confederation
-  /// segment. Consumes the given invariant.
-  ///
-  /// The AS path's tracked ASes are known only as far as the model updates them (see
-  /// BDDRoute.getAsPathContains): routes entering the network can have any values for them, so
-  /// an incoming route whose AS path contains the receiver's AS is excused whatever an assumption
-  /// on its AS-path regexes says.
-  private Invariant excuseAsPathLoop(Invariant requirement, Edge edge) {
-    Long receiverAs = edge.getDstAs();
-    if (receiverAs == null || edge.dstAllowsLocalAsIn()) {
-      return requirement;
-    }
-    BDDRoute route = tbdd.getOriginalRoute();
-    BDD loop = tbdd.getFactory().zero();
-    BDD contains = route.getAsPathContains(receiverAs);
-    if (contains != null) {
-      loop.orWith(contains.id());
-    }
-    BDD containsConfed = route.getAsPathContainsConfed(receiverAs);
-    if (containsConfed != null) {
-      loop.orWith(containsConfed.id());
-    }
-    if (loop.isZero()) {
-      loop.free();
-      return requirement;
-    }
-    Invariant excused = new Invariant(tbdd, requirement.getBDD().or(loop));
-    loop.free();
-    requirement.free();
-    return excused;
+  /// BGP's own processing of routes over a session (see BgpSteps), cached per edge: the sender's
+  /// processing before its export policy
+  private RouteStep sendStep(Edge edge) {
+    return sendSteps.computeIfAbsent(edge, bgpSteps::send);
   }
 
-  /// Weakens the given requirement on routes that the sender of the iBGP edge would send over it
-  /// to allow those it does not send because it would not be reflecting them: a route learned over
-  /// iBGP goes to another iBGP peer only if the sender reflects it, as in Batfish
-  /// (BgpProtocolHelper.isReflectable). A route reflector reflects a route learned from one of its
-  /// clients to its non-clients, and to its other clients if client-to-client reflection is on; it
-  /// reflects a route learned from a non-client to its clients only. A router that is not a
-  /// reflector has no clients, so it relays no iBGP route. Consumes the given invariant.
-  ///
-  /// The requirement describes the routes at the sender, before its export policy, whose protocol
-  /// and route-reflector-client state are those its import recorded (see
-  /// Invariant.withImportState).
-  private Invariant excuseUnreflected(Invariant requirement, Edge edge) {
-    Node sender = edge.getSrcNode();
-    if (edge.sessionProtocol() != RoutingProtocol.IBGP || sender == null) {
-      return requirement;
-    }
-    BDDRoute route = tbdd.getOriginalRoute();
-    BDD fromClient = route.getReceivedFromRrClient();
-    BDD notReflected;
-    if (edge.senderTreatsDstAsClient()) {
-      notReflected =
-          sender.clientToClientReflection() ? tbdd.getFactory().zero() : fromClient.id();
-    } else {
-      notReflected = fromClient.not();
-    }
-    BDD excuse = route.getProtocolHistory().value(RoutingProtocol.IBGP).andWith(notReflected);
-    Invariant excused = new Invariant(tbdd, requirement.getBDD().or(excuse));
-    excuse.free();
-    requirement.free();
-    return excused;
+  /// The protocol a route gets from the sender's pre-export processing, after its export policy
+  private RouteStep sentProtocolStep(Edge edge) {
+    return sentProtocolSteps.computeIfAbsent(edge, bgpSteps::sentProtocol);
   }
 
-  /// Weakens the given requirement on routes received over the iBGP edge to allow those that the
-  /// route-reflection loop checks drop: a route whose originator ID is the receiver's router ID, or
-  /// whose cluster list contains one of the receiver's cluster IDs. Batfish performs these checks
-  /// before sending the route, but they are on the attributes of the route as sent, so as RFC 4456
-  /// says, they are done here at the receiver. Consumes the given invariant.
+  /// BGP's transformations after the sender's export policy
+  private List<RouteStep> postExportSteps(Edge edge) {
+    return postExportSteps.computeIfAbsent(edge, e -> bgpSteps.postExport(e, true));
+  }
+
+  /// The receiver's processing before its import policy, including the routes that loop
+  /// prevention drops
+  private RouteStep receiveStep(Edge edge) {
+    return receiveSteps.computeIfAbsent(edge, bgpSteps::receive);
+  }
+
+  /// Leaves each invariant free outside the care set at its location (see LoopStateCareSets): an
+  /// over-approximation of the values that routes there can have for the state that BGP's loop
+  /// prevention and route reflection use, computed forward from the checked assumptions. Every
+  /// invariant is ORed with the complement of its location's care set, and is true wherever no
+  /// route can reach.
   ///
-  /// The two differ in one case, which is not excused: Batfish compares the originator ID before
-  /// the sender sets it to its own router ID (for a route it injects into iBGP), so a sender with
-  /// the receiver's router ID does not have its routes dropped. A sender outside the network is
-  /// not known to have a different router ID, but as with the AS path, a route entering the
-  /// network can have any originator ID and cluster list, whatever an assumption on it says.
-  private Invariant excuseReflectionLoop(Invariant requirement, Edge edge) {
-    Node receiver = edge.getDstNode();
-    if (edge.sessionProtocol() != RoutingProtocol.IBGP || receiver == null) {
-      return requirement;
+  /// This gives the same answer for every check. A backward step only reads an invariant at the
+  /// routes that the step can produce from routes in the care set before it, which the forward
+  /// analysis puts in the care set after it; and every checked assumption lies in the care set at
+  /// its location. Requirements that are false are judged on the care set too (see
+  /// allowsNoRoute). Call before run.
+  public void useCareSets() {
+    careSetsWanted = true;
+  }
+
+  /// The care set at each location reachable from the checked assumptions, once run has computed
+  /// them (see useCareSets); null otherwise
+  @VisibleForTesting
+  @Nullable
+  Map<Location, BDD> getCareSets() {
+    return careSets;
+  }
+
+  /// The invariant, made true outside the care set at the location, if care sets are in use;
+  /// consumes it
+  private Invariant freeOutsideCare(Location location, Invariant invariant) {
+    if (careSets == null) {
+      return invariant;
     }
-    BDDRoute route = tbdd.getOriginalRoute();
-    BDD dropped = tbdd.getFactory().zero();
-    for (long clusterId : receiver.getClusterIds()) {
-      BDD contains = route.getClusterListContains(clusterId);
-      if (contains != null) {
-        dropped.orWith(contains.id());
-      }
+    BDD care = careSets.get(location);
+    if (care != null && care.isOne()) {
+      return invariant;
     }
-    Ip routerId = receiver.getRouterId();
-    Node sender = edge.getSrcNode();
-    if (routerId != null && (sender == null || !routerId.equals(sender.getRouterId()))) {
-      BDD isReceiver = route.originatorIs(routerId);
-      if (isReceiver != null) {
-        dropped.orWith(isReceiver);
-      }
+    BDD relaxed = care == null ? tbdd.getFactory().one() : care.imp(invariant.getBDD());
+    invariant.free();
+    return new Invariant(tbdd, relaxed);
+  }
+
+  /// Whether the invariant allows none of the routes that can reach the location: false, or with
+  /// care sets in use, false on the care set there
+  private boolean allowsNoRoute(Location location, Invariant invariant) {
+    if (invariant.isFalse()) {
+      return true;
     }
-    if (dropped.isZero()) {
-      dropped.free();
-      return requirement;
+    if (careSets == null) {
+      return false;
     }
-    Invariant excused = new Invariant(tbdd, requirement.getBDD().or(dropped));
-    dropped.free();
-    requirement.free();
-    return excused;
+    BDD care = careSets.get(location);
+    return care == null || !invariant.getBDD().andSat(care);
   }
 
   /// The conjunction of the given requirement with what is already required at the location: the
@@ -357,11 +337,14 @@ public class Infer {
           setInferred(src, Invariant.getFalse(this.tbdd));
         } else {
           RoutingPolicy exportPolicy = exports.get(edge);
-          Invariant sent = property.copy().withSentProtocol(edge);
+          // the requirement on the route the export policy produces, then on the route before it,
+          // then on the route at the sender before its pre-export processing, which also drops the
+          // routes it would not reflect
+          Invariant sent =
+              new Invariant(tbdd, sentProtocolStep(edge).pre(property.getBDDCopy()));
           Invariant wp = this.getWeakestPrecondition(sent, exportPolicy);
           sent.free();
-          wp = wp.beforePreExport(edge);
-          wp = excuseUnreflected(wp, edge);
+          wp = new Invariant(tbdd, sendStep(edge).pre(wp.getBDD()));
           Invariant strengthened = strengthen(src, wp);
           Invariant updated = relaxByPreference(src, strengthened);
           if (updated != strengthened) {
@@ -372,11 +355,11 @@ public class Infer {
           // precondition do not have the rest of the prefix constraint (see PrefixRestriction).
           // Every stored invariant must be in restricted form, so that the check for a change
           // compares them exactly.
-          updated = restricted(updated);
+          updated = restricted(freeOutsideCare(src, updated));
           wp.free();
           boolean changed = setInferred(src, updated);
           // a node will never be a checked assumption
-          if (!pushFalse && updated.isFalse()) {
+          if (!pushFalse && allowsNoRoute(src, updated)) {
             return Optional.of(new CounterExample(src, property, location));
           } else if (changed && !working.contains(src)) {
             working.add(src);
@@ -390,26 +373,30 @@ public class Infer {
           } else {
             RoutingPolicy importPolicy = imports.get(edge);
             Invariant wp = this.getWeakestPrecondition(property, importPolicy);
-            wp = wp.withImportState(edge);
-            wp = excuseAsPathLoop(wp, edge);
-            wp = excuseReflectionLoop(wp, edge);
-            wp = wp.preImport(edge);
+            // the requirement on the route the receiver gets, before its import processing (which
+            // also drops the routes loop prevention catches), then on the route as the sender's
+            // export policy produced it, before BGP's own export transformations
+            BDD received = receiveStep(edge).pre(wp.getBDD());
+            wp = new Invariant(tbdd, RouteStep.preAll(postExportSteps(edge), received));
             // restrict again: strengthen may have conjoined an enforced assumption, which belongs
             // to the network and is not restricted, and the excuses ORed in since the weakest
             // precondition do not have the rest of the prefix constraint (see PrefixRestriction).
             // Every stored invariant must be in restricted form, so that the check for a change
             // compares them exactly.
-            Invariant updated = restricted(strengthen(edge, wp));
+            Invariant updated = restricted(freeOutsideCare(edge, strengthen(edge, wp)));
             wp.free();
             boolean changed = setInferred(edge, updated);
             // if we inferred false, but the edge is incoming then this isn't necessarily a
             // counterexample - rather a condition which should be checked if it holds
-            if (!pushFalse && updated.isFalse() && !checkedAssumptions.containsKey(edge)) {
+            if (!pushFalse
+                && allowsNoRoute(edge, updated)
+                && !checkedAssumptions.containsKey(edge)) {
               return Optional.of(new CounterExample(edge, property, location));
-            } else if (updated.isFalse() && checkedAssumptions.containsKey(edge)) {
+            } else if (allowsNoRoute(edge, updated) && checkedAssumptions.containsKey(edge)) {
               // don't push false back past a checked assumption: verificationAssumptionCheck
               // reports whether the assumption implies it. Under a prefix restriction, false
-              // means false for the prefixes of interest.
+              // means false for the prefixes of interest, and with care sets, false on the care
+              // set.
             } else if (changed && !working.contains(edge)) {
               working.add(edge);
             }
@@ -464,6 +451,14 @@ public class Infer {
   public Result run(boolean pushFalse) {
     inferred.clear();
     working.clear();
+    if (careSetsWanted) {
+      if (careSets != null) {
+        careSets.values().forEach(BDD::free);
+      }
+      LOGGER.info("Computing care sets for inference.");
+      careSets =
+          LoopStateCareSets.compute(bgpSteps, nodes, edges, checkedAssumptions, imports, exports);
+    }
     LOGGER.info("Initializing invariants for inference.");
     initializeInvariants(); // adds to working list
     LOGGER.info("Beginning initial inference of safety invariants.");

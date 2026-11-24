@@ -29,12 +29,9 @@ import net.sf.javabdd.BDDFactory;
 import net.sf.javabdd.BDDPairing;
 import org.batfish.common.BatfishException;
 import org.batfish.common.bdd.MutableBDDInteger;
-import org.batfish.datamodel.Ip;
 import org.batfish.datamodel.LineAction;
 import org.batfish.datamodel.PrefixRange;
 import org.batfish.datamodel.PrefixSpace;
-import org.batfish.datamodel.RoutingProtocol;
-import org.batfish.datamodel.bgp.BgpTopologyUtils.ConfedSessionType;
 import org.batfish.datamodel.routing_policy.RoutingPolicy;
 import org.batfish.datamodel.routing_policy.communities.CommunityMatchExpr;
 import org.batfish.minesweeper.ConfigAtomicPredicates;
@@ -744,312 +741,23 @@ public class Invariant {
     return new Invariant(left.tbdd, left.bdd.and(right.bdd));
   }
 
-  /// Returns a version of the current invariant that represents what must hold on export from the
-  /// neighbor in order for this invariant to hold on import over the given edge. In other words, it
-  /// undoes the transformations that BGP performs after the export policy runs, as in Batfish
-  /// (BgpProtocolHelper.transformBgpRoutePostExport):
-  ///
-  /// - The weight is reset to 0.
-  /// - On eBGP, the local preference is reset to 100, except within a confederation, where it is
-  ///   kept.
-  /// - On eBGP, the sender adds its AS for the session to the AS path. Within a confederation it is
-  ///   added as a confederation segment, which does not count toward the path's length. Otherwise
-  ///   it is added as an ordinary segment, which adds one to the length, after the confederation
-  ///   segments are removed if the session crosses a confederation's border. A sender that replaces
-  ///   the ASes in the path (Batfish's replaceNonLocalAsesOnExport) then turns every segment into
-  ///   an ordinary one with its own AS; within a confederation the resulting length depends on the
-  ///   number of confederation segments, which is not tracked, so it is treated as unknown.
-  ///
-  /// An iBGP session across a confederation's border, with a router whose AS is the
-  /// confederation's AS number, changes none of this, so the confederation segments are kept, as
-  /// in Batfish. Consumes this.bdd.
+  /// Returns a version of this invariant that represents what must hold on export from the
+  /// neighbor in order for it to hold on import over the given edge: it undoes the transformations
+  /// that BGP performs after the export policy runs (see BgpSteps.postExport). Consumes this.bdd.
   public Invariant preImport(Edge edge) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    List<BDD> values = new ArrayList<>();
-    values.add(route.getWeight().value(0L));
-    if (!edge.isEBGP()) {
-      return new Invariant(tbdd, substitute(bdd, values));
-    }
-    ConfedSessionType confedType = edge.confedSessionType();
-    boolean withinConfed = confedType == ConfedSessionType.WITHIN_CONFED;
-    boolean replaces = edge.senderReplacesAses();
-    if (!withinConfed) {
-      values.add(route.getLocalPref().value(100L));
-    }
-    values.addAll(sentAsValues(edge, confedType, replaces));
-    BDD result = substitute(bdd, values);
-    // the length the importer sees, in terms of the length the exporter sent
-    if (!withinConfed) {
-      BDD beforePrepend = shiftAsPathLength(result, false);
-      result.free();
-      result = beforePrepend;
-    } else if (replaces) {
-      result = forAll(result, route.getAsPathLength().support());
-    }
+    List<RouteStep> steps = new BgpSteps(tbdd).postExport(edge, true);
+    BDD result = RouteStep.preAll(steps, bdd);
+    BgpSteps.freeAll(steps);
     return new Invariant(tbdd, result);
-  }
-
-  /// Substitutes, for a route the receiver of the edge learns, the state that BGP records for it
-  /// on import, before the import policy runs: the protocol of the session, and whether the route
-  /// came from one of the receiver's route-reflector clients. If the session's type is unknown, the
-  /// result requires this invariant for either type. Consumes this.bdd.
-  ///
-  /// Only invariant inference (Infer) tracks this state; path constraints leave the protocol free.
-  public Invariant withImportState(Edge edge) {
-    RoutingProtocol protocol = edge.sessionProtocol();
-    if (protocol != null) {
-      return new Invariant(tbdd, importState(bdd, edge, protocol));
-    }
-    BDD asIbgp = importState(bdd.id(), edge, RoutingProtocol.IBGP);
-    BDD asEbgp = importState(bdd, edge, RoutingProtocol.BGP);
-    return new Invariant(tbdd, asIbgp.andWith(asEbgp));
-  }
-
-  /// The constraint with the state set on import over the edge with the given protocol
-  /// substituted; consumes the constraint
-  private BDD importState(BDD constraint, Edge edge, RoutingProtocol protocol) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    boolean fromClient = protocol == RoutingProtocol.IBGP && edge.dstTreatsSrcAsClient();
-    BDD client = route.getReceivedFromRrClient();
-    return substitute(
-        constraint,
-        List.of(
-            route.getProtocolHistory().value(protocol), fromClient ? client.id() : client.not()));
-  }
-
-  /// Substitutes, for a route sent over the edge, the protocol that the sender's pre-export
-  /// processing gives it: that of the session. The sender's export policy still sees the protocol
-  /// the route had at the sender, as in Batfish, so this applies to the invariant on the policy's
-  /// output, before its weakest precondition is taken. If the session's type is unknown, the result
-  /// requires this invariant for either type. Consumes this.bdd.
-  public Invariant withSentProtocol(Edge edge) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    RoutingProtocol protocol = edge.sessionProtocol();
-    if (protocol != null) {
-      return new Invariant(
-          tbdd, substitute(bdd, List.of(route.getProtocolHistory().value(protocol))));
-    }
-    BDD asIbgp =
-        substitute(bdd.id(), List.of(route.getProtocolHistory().value(RoutingProtocol.IBGP)));
-    BDD asEbgp = substitute(bdd, List.of(route.getProtocolHistory().value(RoutingProtocol.BGP)));
-    return new Invariant(tbdd, asIbgp.andWith(asEbgp));
-  }
-
-  /// Undoes the updates that the sender's pre-export processing makes, for routes sent over the
-  /// edge, to the state that route reflection uses (BgpProtocolHelper.transformBgpRoutePreExport):
-  ///
-  /// - A route the sender learned over iBGP and sends over iBGP keeps its originator ID, and its
-  ///   cluster list gains the cluster ID the sender uses on the session, if any. (Batfish does not
-  ///   send such a route unless the sender reflects it; see Infer for that excuse.)
-  /// - Any other route gets the sender's router ID as its originator ID and an empty cluster list.
-  ///
-  /// This invariant describes the route after the updates, and the result describes it before, in
-  /// terms of the protocol it had at the sender. If the session's type is unknown, the result
-  /// requires this invariant for either type. Consumes this.bdd.
-  public Invariant beforePreExport(Edge edge) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    // most invariants say nothing about the originator or cluster list, and are left unchanged
-    BDD reflectionVars =
-        tbdd.getFactory()
-            .andAll(route.getClusterListContains())
-            .andWith(route.getOriginator().support());
-    boolean mentioned = bdd.testsVars(reflectionVars);
-    reflectionVars.free();
-    if (!mentioned) {
-      return new Invariant(tbdd, bdd);
-    }
-    RoutingProtocol protocol = edge.sessionProtocol();
-    if (protocol == RoutingProtocol.BGP) {
-      return new Invariant(tbdd, injected(bdd, edge));
-    }
-    BDD learnedOverIbgp = route.getProtocolHistory().value(RoutingProtocol.IBGP);
-    Long clusterId = edge.senderClusterId();
-    BDD inClusterList = clusterId == null ? null : route.getClusterListContains(clusterId);
-    BDD reflected =
-        inClusterList == null ? bdd.id() : substitute(bdd.id(), List.of(inClusterList.id()));
-    BDD overIbgp =
-        learnedOverIbgp
-            .and(reflected)
-            .orWith(learnedOverIbgp.not().andWith(injected(bdd.id(), edge)));
-    reflected.free();
-    learnedOverIbgp.free();
-    if (protocol == null) {
-      overIbgp.andWith(injected(bdd.id(), edge));
-    }
-    bdd.free();
-    return new Invariant(tbdd, overIbgp);
-  }
-
-  /// The constraint with the originator ID set to the sender's router ID and the cluster list
-  /// cleared substituted; consumes the constraint
-  private BDD injected(BDD constraint, Edge edge) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    List<BDD> values = new ArrayList<>();
-    for (BDD contains : route.getClusterListContains()) {
-      values.add(contains.not());
-    }
-    Node sender = edge.getSrcNode();
-    Ip senderId = sender == null ? null : sender.getRouterId();
-    if (senderId != null) {
-      values.add(route.originatorValue(senderId));
-      return substitute(constraint, values);
-    }
-    // the originator ID is unknown, so the constraint must hold for any value of it
-    return forAll(substitute(constraint, values), route.getOriginator().support());
-  }
-
-  /// Substitutes the given values for some of the route's variables in the constraint, in a single
-  /// pass. Each value is a conjunction of literals over the variables it assigns, such as a
-  /// negated variable or a BDDDomain or MutableBDDInteger value. If the constraint tests none of
-  /// those variables it is returned as is, after one pass that builds nothing. Consumes the
-  /// constraint and the values.
-  private BDD substitute(BDD constraint, List<BDD> values) {
-    if (values.isEmpty()) {
-      return constraint;
-    }
-    BDD cube = tbdd.getFactory().andAllAndFree(values);
-    BDD vars = cube.support();
-    boolean tested = constraint.testsVars(vars);
-    vars.free();
-    if (!tested) {
-      cube.free();
-      return constraint;
-    }
-    BDD result = constraint.restrict(cube);
-    cube.free();
-    constraint.free();
-    return result;
-  }
-
-  /// Sets the given values for some of the route's variables in the constraint, in a single pass:
-  /// the forward counterpart of substitute, which forgets what the constraint said about those
-  /// variables and conjoins the values. Consumes the constraint and the values.
-  private BDD assign(BDD constraint, List<BDD> values) {
-    if (values.isEmpty()) {
-      return constraint;
-    }
-    BDD cube = tbdd.getFactory().andAllAndFree(values);
-    BDD vars = cube.support();
-    BDD result = constraint.existEq(vars).andWith(cube);
-    vars.free();
-    return result;
-  }
-
-  /// The constraint required for every value of the given variables; consumes both
-  private static BDD forAll(BDD constraint, BDD vars) {
-    if (!constraint.testsVars(vars)) {
-      vars.free();
-      return constraint;
-    }
-    BDD result = constraint.forAll(vars);
-    vars.free();
-    constraint.free();
-    return result;
-  }
-
-  /// The values that an eBGP export over the edge gives the tracked AS-path state, as fresh
-  /// literals: the sender's AS is added, within a confederation as a confederation segment; and
-  /// the confederation segments are removed when crossing a confederation's border, as are all
-  /// segments when the sender replaces the ASes in the path (leaving only its own AS).
-  private List<BDD> sentAsValues(Edge edge, ConfedSessionType confedType, boolean replaces) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    boolean withinConfed = confedType == ConfedSessionType.WITHIN_CONFED;
-    Long senderAs = edge.senderAs();
-    BDD added =
-        senderAs == null
-            ? null
-            : withinConfed && !replaces
-                ? route.getAsPathContainsConfed(senderAs)
-                : route.getAsPathContains(senderAs);
-    List<BDD> values = new ArrayList<>();
-    if (added != null) {
-      values.add(added.id());
-    }
-    if (replaces) {
-      for (BDD contains : route.getAsPathContains()) {
-        if (!contains.equals(added)) {
-          values.add(contains.not());
-        }
-      }
-    }
-    if (replaces || confedType == ConfedSessionType.ACROSS_CONFED_BORDER) {
-      for (BDD contains : route.getAsPathContainsConfed()) {
-        if (!contains.equals(added)) {
-          values.add(contains.not());
-        }
-      }
-    }
-    return values;
-  }
-
-  /**
-   * Relates the AS-path length before and after the sender prepends its own ASN on an EBGP export.
-   * When {@code exporting} the given constraint describes the route being sent and the result
-   * describes it as received; otherwise the direction is reversed, so the result is the constraint
-   * that the sender must satisfy. Does not consume the given bdd.
-   *
-   * <p>The length is modeled as a fixed-width integer, so the increment saturates at the maximum
-   * representable length rather than overflowing. Unlike the clipping used for local preference,
-   * this is not a router behaviour -- an AS path is just a count -- it is a widening that makes the
-   * fixed-width field sound: the top value means "that many or more". Saturation therefore makes
-   * the increment non-injective, and the reverse direction is genuinely a relation rather than a
-   * decrement, since a route received at the top length may have been sent at either of the top
-   * two lengths.
-   *
-   * <p>TODO: nothing reports when a length actually saturates. Constraints written by the user are
-   * rejected at the maximum (see ClauseBuilder), but a length computed by the analysis can still
-   * reach the ceiling, after which every result about it is really a statement about "15 or more".
-   * That is sound, but it is silent: a good path may be reported whose real AS path is longer than
-   * the one shown. Either surface a warning when a computed length saturates, or widen the field
-   * far enough that real networks cannot reach it.
-   */
-  private BDD shiftAsPathLength(BDD constraint, boolean exporting) {
-    MutableBDDInteger asPathLength = tbdd.getOriginalRoute().getAsPathLength();
-    // derived from the field width so that this stays correct if BDDRoute ever widens the field
-    long maxLength = (1L << asPathLength.size()) - 1;
-    BDD support = asPathLength.support();
-    BDD result = tbdd.getFactory().zero();
-    for (long sent = 0; sent <= maxLength; sent++) {
-      long received = Math.min(sent + 1, maxLength);
-      // restrict the constraint to the length it talks about on one side of the export, then
-      // rewrite that length to the corresponding length on the other side
-      BDD from = asPathLength.value(exporting ? sent : received);
-      BDD restricted = constraint.and(from);
-      from.free();
-      restricted.existEq(support);
-      result.orWith(restricted.andWith(asPathLength.value(exporting ? received : sent)));
-    }
-    support.free();
-    return result;
   }
 
   /// Like preImport above, but in the reverse direction (for use in a strongest postcondition
   /// computation): applies the transformations that BGP performs after the export policy runs.
   /// Consumes this.bdd.
   public Invariant postExport(Edge edge) {
-    BDDRoute route = tbdd.getOriginalRoute();
-    List<BDD> values = new ArrayList<>();
-    values.add(route.getWeight().value(0L));
-    if (!edge.isEBGP()) {
-      return new Invariant(tbdd, assign(bdd, values));
-    }
-    ConfedSessionType confedType = edge.confedSessionType();
-    boolean withinConfed = confedType == ConfedSessionType.WITHIN_CONFED;
-    boolean replaces = edge.senderReplacesAses();
-    if (!withinConfed) {
-      values.add(route.getLocalPref().value(100L));
-    }
-    values.addAll(sentAsValues(edge, confedType, replaces));
-    BDD result = assign(bdd, values);
-    if (!withinConfed) {
-      BDD prepended = shiftAsPathLength(result, true);
-      result.free();
-      result = prepended;
-    } else if (replaces) {
-      BDD support = route.getAsPathLength().support();
-      result = result.existEq(support);
-      support.free();
-    }
+    List<RouteStep> steps = new BgpSteps(tbdd).postExport(edge, true);
+    BDD result = RouteStep.postAll(steps, bdd);
+    BgpSteps.freeAll(steps);
     return new Invariant(tbdd, result);
   }
 

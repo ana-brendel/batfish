@@ -45,11 +45,16 @@ import org.batfish.datamodel.routing_policy.statement.SetLocalPreference;
 import org.batfish.datamodel.routing_policy.statement.Statement;
 import org.batfish.datamodel.routing_policy.statement.Statements;
 import org.batfish.minesweeper.BgpLoopTracking;
+import org.batfish.minesweeper.bdd.BDDRoute;
 import org.batfish.minesweeper.bdd.TransferBDD;
 import org.batfish.minesweeper.question.searchroutepolicies.RegexConstraint;
 import org.batfish.minesweeper.question.searchroutepolicies.RegexConstraints;
+import org.batfish.minesweeper.question.verificationutilities.BgpSteps;
+import org.batfish.minesweeper.question.verificationutilities.Edge;
 import org.batfish.minesweeper.question.verificationutilities.Invariant;
+import org.batfish.minesweeper.question.verificationutilities.Location;
 import org.batfish.minesweeper.question.verificationutilities.NetworkInfo;
+import org.batfish.minesweeper.question.verificationutilities.RouteStep;
 import org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.Networkv2;
 import org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.NodeRecord;
 import org.junit.Before;
@@ -798,5 +803,135 @@ public class InferLoopPreventionTest {
     BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
     assertEquals(List.of(), tracking.clusterIds());
     assertEquals(List.of(), tracking.routerIds());
+  }
+  // Care sets (Infer.useCareSets). Inference with care sets must infer, at each location, an
+  // invariant that agrees on the care set there with the one it infers without them, and give the
+  // same verdict. The networks below have route reflection, confederations and prepends, so that
+  // the care sets actually restrict the loop-prevention state.
+
+  /// Runs inference for "no route at node carries 2:2" (as the interference check runs it) with
+  /// and without care sets, and checks that they agree on every location's care set
+  private void checkCareSetsAgree(Networkv2 net, NodeRecord node) {
+    BDD property =
+        Invariant.clauseBuilder()
+            .setCommunities(new RegexConstraints(List.of(RegexConstraint.parse("!" + COMM))))
+            .build(net.tbdd(), net.template());
+    NetworkInfo info = net.getInfo(PREFIX_SPACE);
+    Infer plain = info.toInfer();
+    plain.addProperty(node.instantiate(info), new Invariant(net.tbdd(), property.id()));
+    Infer.Result plainResult = plain.run(true);
+    Infer cared = info.toInfer();
+    cared.addProperty(node.instantiate(info), new Invariant(net.tbdd(), property.id()));
+    cared.useCareSets();
+    Infer.Result caredResult = cared.run(true);
+    Map<Location, BDD> care = cared.getCareSets();
+
+    assertEquals(plainResult.verified, caredResult.verified);
+    assertEquals(plainResult.checks.keySet(), caredResult.checks.keySet());
+    boolean restricts = false;
+    for (Map.Entry<Location, Invariant> entry : plainResult.invariants.entrySet()) {
+      Location location = entry.getKey();
+      BDD careHere = care.get(location);
+      Invariant withCare = caredResult.invariants.get(location);
+      if (careHere == null) {
+        // no route reaches the location, so its invariant is free
+        assertTrue(withCare == null || withCare.isTrue());
+        continue;
+      }
+      restricts |= !careHere.isOne();
+      assertEquals(
+          "invariant at " + location,
+          entry.getValue().getBDD().and(careHere),
+          withCare.getBDD().and(careHere));
+    }
+    // otherwise the comparison above proves nothing
+    assertTrue("some care set restricts the routes", restricts);
+  }
+
+  /// Two clusters, each with a client that has an external neighbor
+  private Networkv2 twoClusters() {
+    NodeRecord a = router("a", 1);
+    NodeRecord rr1 = router("rr1", 1);
+    NodeRecord rr2 = router("rr2", 1);
+    NodeRecord c = router("c", 1);
+    external(a, "100.0.0.1", 100);
+    external(c, "100.0.0.2", 200);
+    session(a, rr1);
+    session(rr1, rr2);
+    session(rr2, c);
+    export(rr1, rr2, TAG);
+    reflector(rr1, 1);
+    reflector(rr2, 2);
+    client(rr1, a);
+    client(rr2, c);
+    return build();
+  }
+
+  /// The router of the network being built with the given name
+  private NodeRecord routerNamed(String name) {
+    return configs.keySet().stream().filter(n -> n.name().equals(name)).findFirst().orElseThrow();
+  }
+
+  @Test
+  public void careSetsAgreeWithRouteReflection() {
+    Networkv2 net = twoClusters();
+    checkCareSetsAgree(net, routerNamed("c"));
+  }
+
+  @Test
+  public void careSetsAgreeWithConfederationsAndPrepends() {
+    NodeRecord c1 = router("c1", 65001);
+    NodeRecord c2 = router("c2", 65002);
+    NodeRecord d = router("d", 2);
+    confederation(100, c1, c2);
+    external(c1, "100.0.0.1", 1000);
+    session(c1, c2);
+    session(c2, d);
+    session(d, c1);
+    export(c2, d, TAG_AND_PREPEND);
+    checkCareSetsAgree(build(), c1);
+  }
+
+  /// Each of BGP's steps (BgpSteps) is one relation, read backward by pre and forward by post, so
+  /// for every constraint q: post(pre(q)) implies q, and q implies pre(post(q))
+  @Test
+  public void bgpStepsPreAndPostAreDual() {
+    Networkv2 net = twoClusters();
+    NetworkInfo info = net.getInfo(PREFIX_SPACE);
+    BDDRoute route = net.tbdd().getOriginalRoute();
+    BDD ibgp = route.getProtocolHistory().value(RoutingProtocol.IBGP);
+    BDD clusterOne = route.getClusterListContains(1L);
+    List<BDD> constraints =
+        List.of(
+            clusterOne.or(ibgp.and(route.getReceivedFromRrClient().not())),
+            route.getAsPathContains()[0].not().andWith(route.getAsPathLength().value(3)),
+            route.getOriginator().value(0).orWith(route.getLocalPref().value(100)),
+            route.getProtocolHistory().value(RoutingProtocol.BGP).andWith(clusterOne.id()),
+            route.getWeight().value(5).orWith(ibgp.id()));
+    BgpSteps steps = new BgpSteps(net.tbdd());
+    int checked = 0;
+    for (NodeRecord record : configs.keySet()) {
+      for (Edge edge : record.instantiate(info).getAllIncomingEdges()) {
+        List<RouteStep> all = new ArrayList<>();
+        if (edge.hasSrcNode()) {
+          all.add(steps.send(edge));
+        }
+        all.add(steps.sentProtocol(edge));
+        all.addAll(steps.postExport(edge, true));
+        all.addAll(steps.postExport(edge, false));
+        all.add(steps.receive(edge));
+        for (RouteStep step : all) {
+          for (BDD q : constraints) {
+            BDD postPre = step.post(step.pre(q.id()));
+            assertTrue("post(pre(q)) implies q over " + edge, postPre.imp(q).isOne());
+            BDD prePost = step.pre(step.post(q.id()));
+            assertTrue("q implies pre(post(q)) over " + edge, q.imp(prePost).isOne());
+            checked++;
+          }
+        }
+        BgpSteps.freeAll(all);
+      }
+    }
+    assertTrue(checked > 0);
   }
 }

@@ -211,6 +211,7 @@ public class ReachabilityAnswerer extends Answerer {
       Path weakenedPathConstraints = goodPath;
       Infer inference = info.toInfer();
       inference.restrictToPrefix(prefix);
+      inference.useCareSets();
       inference.addPreferenceRestrictions(reachableGood);
 
       /// IN PROGRESS: commented out code attempts to weaken the reachability constraints

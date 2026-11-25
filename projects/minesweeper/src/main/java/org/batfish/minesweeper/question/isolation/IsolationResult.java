@@ -25,6 +25,7 @@ public record IsolationResult(
     Map<Location, Bgpv4Route> checks,
     Map<Location, Invariant> targets,
     Map<Location, Invariant> results,
+    Set<Location> allowingNoRoute,
     Optional<Infer.CounterExample> inferenceCounter) {
 
   private void addGroupsToTAE(
@@ -142,7 +143,7 @@ public record IsolationResult(
                 String counterexample_str =
                     checks.containsKey(loc)
                         ? nonDefaultRoute(checks.get(loc))
-                        : (results.get(loc).isFalse() && !assumption_str.equals("false")
+                        : (allowingNoRoute.contains(loc) && !assumption_str.equals("false")
                             ? "any route is counterexample"
                             : "");
 
@@ -226,7 +227,7 @@ public record IsolationResult(
                   String counterexample_str =
                       checks.containsKey(loc)
                           ? nonDefaultRoute(checks.get(loc))
-                          : (results.get(loc).isFalse() ? "any route is counterexample" : "");
+                          : (allowingNoRoute.contains(loc) ? "any route is counterexample" : "");
 
                   // add the specific result to the map
                   groupings

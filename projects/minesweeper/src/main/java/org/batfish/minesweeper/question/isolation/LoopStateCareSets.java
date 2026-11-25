@@ -13,6 +13,7 @@ import java.util.Set;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import net.sf.javabdd.BDD;
+import net.sf.javabdd.BDDFactory;
 import org.batfish.datamodel.routing_policy.RoutingPolicy;
 import org.batfish.datamodel.routing_policy.expr.AsExpr;
 import org.batfish.datamodel.routing_policy.expr.ExplicitAs;
@@ -53,9 +54,10 @@ final class LoopStateCareSets {
     this.exports = exports;
   }
 
-  /// The care set at each location reachable from the sources (locations missing from the result
-  /// can be reached by no route). The sources are the checked assumptions; nodes and edges are the
-  /// network's.
+  /// The care set at each location the analysis covers: every node, each node's sessions in both
+  /// directions, the given edges and the sources. It is false at a covered location that no route
+  /// can reach. A location missing from the result was not analyzed, so nothing is known about the
+  /// routes there. The sources are the checked assumptions; nodes and edges are the network's.
   static @Nonnull Map<Location, BDD> compute(
       @Nonnull BgpSteps steps,
       @Nonnull Map<String, Node> nodes,
@@ -68,9 +70,17 @@ final class LoopStateCareSets {
 
   private Map<Location, BDD> run(
       Map<String, Node> nodes, Collection<Edge> edges, Map<Location, Invariant> sources) {
-    // the edges each node sends routes over, as the network's own edge objects
+    // the edges each node sends routes over: the network's edges may include only one direction of
+    // a session, and may leave out the sessions to neighbors outside the network, so each node's
+    // sessions are added in both directions
     Set<Edge> allEdges = new LinkedHashSet<>(edges);
-    nodes.values().forEach(n -> allEdges.addAll(n.getAllIncomingEdges()));
+    nodes
+        .values()
+        .forEach(
+            n -> {
+              allEdges.addAll(n.getAllIncomingEdges());
+              allEdges.addAll(n.getAllOutgoingEdges());
+            });
     Map<String, List<Edge>> outgoing = new HashMap<>();
     for (Edge edge : allEdges) {
       Node sender = edge.getSrcNode();
@@ -84,6 +94,7 @@ final class LoopStateCareSets {
     Map<Edge, List<RouteStep>> postExport = new HashMap<>();
     Map<Edge, RouteStep> receive = new HashMap<>();
     BDD vars = steps.loopStateVars();
+    BDDFactory factory = vars.getFactory();
     sources.forEach((location, assumption) -> join(location, assumption.getBDD().project(vars)));
     vars.free();
 
@@ -115,6 +126,12 @@ final class LoopStateCareSets {
     sentProtocol.values().forEach(RouteStep::free);
     postExport.values().forEach(BgpSteps::freeAll);
     receive.values().forEach(RouteStep::free);
+
+    // the covered locations that no route reaches
+    Set<Location> covered = new HashSet<>(nodes.values());
+    covered.addAll(allEdges);
+    covered.addAll(sources.keySet());
+    covered.forEach(location -> care.computeIfAbsent(location, l -> factory.zero()));
     return care;
   }
 

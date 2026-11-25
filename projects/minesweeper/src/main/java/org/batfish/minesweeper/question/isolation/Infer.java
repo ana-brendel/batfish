@@ -24,7 +24,10 @@ import org.batfish.minesweeper.utils.Tuple;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -68,7 +71,7 @@ public class Infer {
   /// Whether to compute care sets (see useCareSets), and the care set at each location reachable
   /// from the checked assumptions once computed
   private boolean careSetsWanted = false;
-  private @Nullable Map<Location, BDD> careSets = null;
+  private @Nullable Map<Location, CareSet> careSets = null;
 
   /// The restriction to the prefixes of interest, if any (see restrictToPrefix)
   private @Nullable PrefixRestriction prefixRestriction = null;
@@ -82,17 +85,23 @@ public class Infer {
     public final Map<Location, Invariant> invariants;
     public final Optional<CounterExample> counter;
     public final Map<Location, Bgpv4Route> checks;
+    /// The locations whose invariant allows none of the routes that can reach them: false, or with
+    /// care sets in use, false on the care set there (see useCareSets); locations no route can
+    /// reach are left out
+    public final Set<Location> allowingNoRoute;
     public final Map<BDD, String> cache = new HashMap<>();
 
     public Result(
         boolean verified,
         Map<Location, Invariant> invariants,
         Optional<CounterExample> counter,
-        Map<Location, Bgpv4Route> checks) {
+        Map<Location, Bgpv4Route> checks,
+        Set<Location> allowingNoRoute) {
       this.verified = verified;
       this.invariants = invariants;
       this.counter = counter;
       this.checks = checks;
+      this.allowingNoRoute = allowingNoRoute;
     }
 
     public boolean inferredTrue() {
@@ -249,7 +258,8 @@ public class Infer {
   /// over-approximation of the values that routes there can have for the state that BGP's loop
   /// prevention and route reflection use, computed forward from the checked assumptions. Every
   /// invariant is ORed with the complement of its location's care set, and is true wherever no
-  /// route can reach.
+  /// route can reach. A location the forward analysis did not cover keeps its invariant as is, so
+  /// a gap in the analysis costs size, not soundness.
   ///
   /// This gives the same answer for every check. A backward step only reads an invariant at the
   /// routes that the step can produce from routes in the care set before it, which the forward
@@ -260,40 +270,42 @@ public class Infer {
     careSetsWanted = true;
   }
 
-  /// The care set at each location reachable from the checked assumptions, once run has computed
-  /// them (see useCareSets); null otherwise
+  /// The care set at each location the forward analysis covers (false where no route can reach),
+  /// once run has computed them (see useCareSets); empty otherwise
   @VisibleForTesting
-  @Nullable
   Map<Location, BDD> getCareSets() {
-    return careSets;
+    if (careSets == null) {
+      return Map.of();
+    }
+    Map<Location, BDD> sets = new HashMap<>();
+    careSets.forEach((location, care) -> sets.put(location, care._care));
+    return sets;
   }
 
-  /// The invariant, made true outside the care set at the location, if care sets are in use;
-  /// consumes it
+  /// The invariant, made true outside the care set at the location, if care sets are in use and
+  /// the location has one; consumes it
   private Invariant freeOutsideCare(Location location, Invariant invariant) {
     if (careSets == null) {
       return invariant;
     }
-    BDD care = careSets.get(location);
-    if (care != null && care.isOne()) {
+    CareSet care = careSets.get(location);
+    if (care == null || care.isEverything()) {
       return invariant;
     }
-    BDD relaxed = care == null ? tbdd.getFactory().one() : care.imp(invariant.getBDD());
+    BDD relaxed = care.freeOutside(invariant.getBDD());
     invariant.free();
     return new Invariant(tbdd, relaxed);
   }
 
   /// Whether the invariant allows none of the routes that can reach the location: false, or with
-  /// care sets in use, false on the care set there
+  /// care sets in use, false on the care set there. A location that no route can reach does not
+  /// count, since nothing there can violate the property.
   private boolean allowsNoRoute(Location location, Invariant invariant) {
-    if (invariant.isFalse()) {
-      return true;
+    CareSet care = careSets == null ? null : careSets.get(location);
+    if (care == null) {
+      return invariant.isFalse();
     }
-    if (careSets == null) {
-      return false;
-    }
-    BDD care = careSets.get(location);
-    return care == null || !invariant.getBDD().andSat(care);
+    return !care.isEmpty() && !invariant.getBDD().andSat(care._care);
   }
 
   /// The conjunction of the given requirement with what is already required at the location: the
@@ -453,11 +465,29 @@ public class Infer {
     working.clear();
     if (careSetsWanted) {
       if (careSets != null) {
-        careSets.values().forEach(BDD::free);
+        Set<CareSet> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
+        distinct.addAll(careSets.values());
+        distinct.forEach(CareSet::free);
       }
       LOGGER.info("Computing care sets for inference.");
-      careSets =
+      Map<Location, BDD> sets =
           LoopStateCareSets.compute(bgpSteps, nodes, edges, checkedAssumptions, imports, exports);
+      // many locations have the same care set, which is split once
+      Map<BDD, CareSet> split = new HashMap<>();
+      careSets = new HashMap<>();
+      sets.forEach(
+          (location, care) -> {
+            CareSet existing = split.get(care);
+            if (existing == null) {
+              existing = new CareSet(care);
+              split.put(care, existing);
+            } else {
+              care.free();
+            }
+            careSets.put(location, existing);
+          });
+      LOGGER.info(
+          "Care sets: {} locations, {} distinct care sets.", careSets.size(), split.size());
     }
     LOGGER.info("Initializing invariants for inference.");
     initializeInvariants(); // adds to working list
@@ -475,7 +505,15 @@ public class Infer {
         : "Checks that all invariants are sufficient as preconditions to imply the following postcondition";
      */
 
-    return new Result(counter.isEmpty() && checks.isEmpty(), inferred, counter, checks);
+    Set<Location> allowingNoRoute = new HashSet<>();
+    inferred.forEach(
+        (location, invariant) -> {
+          if (allowsNoRoute(location, invariant)) {
+            allowingNoRoute.add(location);
+          }
+        });
+    return new Result(
+        counter.isEmpty() && checks.isEmpty(), inferred, counter, checks, allowingNoRoute);
   }
 
   /**
@@ -541,26 +579,8 @@ public class Infer {
     private final BDD _rest;
 
     PrefixRestriction(BDD prefixes) {
-      BDDFactory factory = prefixes.getFactory();
-      BDD cube = factory.one();
-      BDD support = prefixes.support();
-      for (int var : support.scanSet()) {
-        BDD positive = factory.ithVar(var);
-        BDD negative = factory.nithVar(var);
-        if (!prefixes.andSat(negative)) {
-          cube.andWith(positive);
-          negative.free();
-        } else if (!prefixes.andSat(positive)) {
-          cube.andWith(negative);
-          positive.free();
-        } else {
-          positive.free();
-          negative.free();
-        }
-      }
-      support.free();
-      _cube = cube;
-      _rest = prefixes.restrict(cube);
+      _cube = ImpliedLiterals.of(prefixes);
+      _rest = prefixes.restrict(_cube);
     }
 
     /// The restriction of the BDD; does not consume it
@@ -579,6 +599,54 @@ public class Infer {
     void free() {
       _cube.free();
       _rest.free();
+    }
+  }
+
+  /// A care set (see useCareSets), split like PrefixRestriction into the literals it implies and
+  /// the rest. An invariant I is stored as I with the implied literals' values substituted, ORed
+  /// with the complement of the rest:
+  ///
+  /// - It agrees with I on the care set, since every route there has those values.
+  /// - It depends only on I's values on the care set, which keeps the fixpoint's check for a change
+  ///   exact.
+  /// - It does not mention the implied literals' variables at all, and the complement it is ORed
+  ///   with is that of the smaller residual care set.
+  private static final class CareSet {
+    /// the whole care set
+    private final BDD _care;
+    /// the literals it implies (one if none)
+    private final BDD _implied;
+    /// the complement of the rest: the care set with those literals substituted
+    private final BDD _notRest;
+
+    /// Takes ownership of the care set. A false care set (no route reaches the location) implies
+    /// no literals here, so its residual is false and every invariant becomes true.
+    CareSet(BDD care) {
+      _care = care;
+      _implied = care.isZero() ? care.getFactory().one() : ImpliedLiterals.of(care);
+      BDD rest = care.restrict(_implied);
+      _notRest = rest.not();
+      rest.free();
+    }
+
+    boolean isEverything() {
+      return _care.isOne();
+    }
+
+    boolean isEmpty() {
+      return _care.isZero();
+    }
+
+    /// The invariant, free outside the care set; does not consume it
+    BDD freeOutside(BDD invariant) {
+      BDD substituted = _implied.isOne() ? invariant.id() : invariant.restrict(_implied);
+      return _notRest.isZero() ? substituted : substituted.orWith(_notRest.id());
+    }
+
+    void free() {
+      _care.free();
+      _implied.free();
+      _notRest.free();
     }
   }
 

@@ -110,6 +110,7 @@ public final class IsolationAnswerer extends Answerer {
   public static IsolationResult run(NetworkInfo info, Map<Location, Invariant.Builder> targets) {
     // Set up and run the invariant inference
     Infer inference = info.toInfer();
+    inference.useCareSets();
     targets.forEach(
         (loc, builder) ->
             inference.addProperty(loc, info.buildInvariant(loc, builder, true, false)));
@@ -124,6 +125,7 @@ public final class IsolationAnswerer extends Answerer {
         result.checks,
         inference.getTargets(),
         inference.getInferred(),
+        result.allowingNoRoute,
         result.counter);
   }
 

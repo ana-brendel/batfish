@@ -8,6 +8,7 @@ import static org.batfish.minesweeper.question.verificationutilities.TestConfigC
 import static org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.permitRoute;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableSortedMap;
@@ -19,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import net.sf.javabdd.BDD;
 import org.batfish.datamodel.BgpActivePeerConfig;
 import org.batfish.datamodel.Configuration;
@@ -54,6 +56,7 @@ import org.batfish.minesweeper.question.verificationutilities.Edge;
 import org.batfish.minesweeper.question.verificationutilities.Invariant;
 import org.batfish.minesweeper.question.verificationutilities.Location;
 import org.batfish.minesweeper.question.verificationutilities.NetworkInfo;
+import org.batfish.minesweeper.question.verificationutilities.Node;
 import org.batfish.minesweeper.question.verificationutilities.RouteStep;
 import org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.Networkv2;
 import org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.NodeRecord;
@@ -812,20 +815,29 @@ public class InferLoopPreventionTest {
   /// Runs inference for "no route at node carries 2:2" (as the interference check runs it) with
   /// and without care sets, and checks that they agree on every location's care set
   private void checkCareSetsAgree(Networkv2 net, NodeRecord node) {
+    checkCareSetsAgree(net, info -> Set.of(node.instantiate(info)));
+  }
+
+  private void checkCareSetsAgree(
+      Networkv2 net, Function<NetworkInfo, Set<Location>> targets) {
     BDD property =
         Invariant.clauseBuilder()
             .setCommunities(new RegexConstraints(List.of(RegexConstraint.parse("!" + COMM))))
             .build(net.tbdd(), net.template());
     NetworkInfo info = net.getInfo(PREFIX_SPACE);
     Infer plain = info.toInfer();
-    plain.addProperty(node.instantiate(info), new Invariant(net.tbdd(), property.id()));
+    targets.apply(info).forEach(t -> plain.addProperty(t, new Invariant(net.tbdd(), property.id())));
     Infer.Result plainResult = plain.run(true);
     Infer cared = info.toInfer();
-    cared.addProperty(node.instantiate(info), new Invariant(net.tbdd(), property.id()));
+    targets.apply(info).forEach(t -> cared.addProperty(t, new Invariant(net.tbdd(), property.id())));
     cared.useCareSets();
     Infer.Result caredResult = cared.run(true);
     Map<Location, BDD> care = cared.getCareSets();
 
+    for (Location target : targets.apply(info)) {
+      assertTrue("care set at " + target, care.containsKey(target));
+      assertFalse("routes reach " + target, care.get(target).isZero());
+    }
     assertEquals(plainResult.verified, caredResult.verified);
     assertEquals(plainResult.checks.keySet(), caredResult.checks.keySet());
     boolean restricts = false;
@@ -833,7 +845,8 @@ public class InferLoopPreventionTest {
       Location location = entry.getKey();
       BDD careHere = care.get(location);
       Invariant withCare = caredResult.invariants.get(location);
-      if (careHere == null) {
+      assertNotNull("care set at " + location, careHere);
+      if (careHere.isZero()) {
         // no route reaches the location, so its invariant is free
         assertTrue(withCare == null || withCare.isTrue());
         continue;
@@ -843,6 +856,13 @@ public class InferLoopPreventionTest {
           "invariant at " + location,
           entry.getValue().getBDD().and(careHere),
           withCare.getBDD().and(careHere));
+      // the variables the care set fixes are substituted away
+      BDD implied = ImpliedLiterals.of(careHere);
+      if (!implied.isOne()) {
+        assertFalse(
+            "invariant at " + location + " mentions a fixed variable",
+            withCare.getBDD().testsVars(implied.support()));
+      }
     }
     // otherwise the comparison above proves nothing
     assertTrue("some care set restricts the routes", restricts);
@@ -876,6 +896,41 @@ public class InferLoopPreventionTest {
   public void careSetsAgreeWithRouteReflection() {
     Networkv2 net = twoClusters();
     checkCareSetsAgree(net, routerNamed("c"));
+  }
+
+  /// A target on the edges that leave the network, as in a check that no route leaves with a
+  /// community
+  @Test
+  public void careSetsAgreeOnEdgesLeavingTheNetwork() {
+    Networkv2 net = twoClusters();
+    checkCareSetsAgree(net, NetworkInfo::allEdgesLeavingNetwork);
+  }
+
+  /// The network's edges may leave out the sessions to neighbors outside the network (as for a
+  /// snapshot of full configurations), but routes still leave over them, so they get care sets
+  @Test
+  public void careSetsCoverEdgesLeavingTheNetwork() {
+    Networkv2 net = twoClusters();
+    NetworkInfo info = net.getInfo(PREFIX_SPACE);
+    Map<String, Node> nodes = new HashMap<>();
+    Set<Edge> intoRouters = new HashSet<>();
+    for (NodeRecord record : configs.keySet()) {
+      Node node = record.instantiate(info);
+      nodes.put(node.getName(), node);
+      intoRouters.addAll(node.getAllIncomingEdges());
+    }
+    Set<Location> leaving = info.allEdgesLeavingNetwork();
+    assertFalse(leaving.isEmpty());
+    assertTrue(leaving.stream().noneMatch(intoRouters::contains));
+    BgpSteps steps = new BgpSteps(net.tbdd());
+    Map<Location, BDD> care =
+        LoopStateCareSets.compute(
+            steps, nodes, intoRouters, info.getCheckedAssumptions(), Map.of(), Map.of());
+    for (Location edge : leaving) {
+      assertTrue("care set at " + edge, care.containsKey(edge));
+      assertFalse("routes leave over " + edge, care.get(edge).isZero());
+    }
+    care.values().forEach(BDD::free);
   }
 
   @Test

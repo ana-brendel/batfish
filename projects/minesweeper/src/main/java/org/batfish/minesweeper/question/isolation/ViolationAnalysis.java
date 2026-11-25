@@ -20,6 +20,7 @@ public class ViolationAnalysis {
   private static boolean batchHasViolation(
       NetworkInfo info, List<Map.Entry<Location, Invariant>> batch) {
     Infer inference = info.toInfer();
+    inference.useCareSets();
     batch.forEach(entry -> inference.addProperty(entry.getKey(), entry.getValue().copy()));
     Infer.Result verification = inference.run(false); // don't need to log each iteration
     verification.invariants.values().forEach(Invariant::free);

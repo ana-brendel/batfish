@@ -332,12 +332,36 @@ public final class BDDRoute implements IDeepCopy<BDDRoute> {
     int idx = 0;
     int len;
     // The variables that invariant inference's loop-prevention excuses test, and the AS-path length,
-    // come first in the variable order. Inference ORs these excuses into requirements and conjoins
+    // come first in the variable order: the received-from-client flag, the originator, the cluster
+    // list, the AS-path membership bits (ordinary, then confederation), then the AS-path length. Inference ORs these excuses into requirements and conjoins
     // requirements from many locations; with the excuse variables at the top, a BDD splits on them
     // first and each branch below is a plain conjunction, rather than having to track through every
     // other variable which requirements failed. Code must therefore refer to variables through
     // these fields, not assume their numbers (for example, that community atomic predicate i is
     // variable i).
+
+    _receivedFromRrClient = factory.ithVar(idx);
+    _bitNames.put(idx, "received from route-reflector client");
+    idx++;
+
+    _trackedRouterIds = loopTracking.routerIds();
+    _originator =
+        new BDDDomain<>(
+            factory,
+            IntStream.range(-1, _trackedRouterIds.size()).boxed().collect(Collectors.toList()),
+            idx);
+    len = _originator.getInteger().size();
+    addBitNames("originator", len, idx, false);
+    idx += len;
+
+    // Initialize one BDD per tracked cluster ID, each of which has a corresponding BDD variable
+    _trackedClusterIds = loopTracking.clusterIds();
+    _clusterListContains = new BDD[_trackedClusterIds.size()];
+    for (int i = 0; i < _trackedClusterIds.size(); i++) {
+      _clusterListContains[i] = factory.ithVar(idx);
+      _bitNames.put(idx, "cluster list contains " + _trackedClusterIds.get(i));
+      idx++;
+    }
 
     // Initialize one BDD per tracked AS number, each of which has a corresponding BDD variable
     _trackedAses = ImmutableList.copyOf(trackedAses);
@@ -357,29 +381,6 @@ public final class BDDRoute implements IDeepCopy<BDDRoute> {
       _bitNames.put(idx, "AS path contains confederation member " + _trackedConfedAses.get(i));
       idx++;
     }
-
-    _receivedFromRrClient = factory.ithVar(idx);
-    _bitNames.put(idx, "received from route-reflector client");
-    idx++;
-
-    // Initialize one BDD per tracked cluster ID, each of which has a corresponding BDD variable
-    _trackedClusterIds = loopTracking.clusterIds();
-    _clusterListContains = new BDD[_trackedClusterIds.size()];
-    for (int i = 0; i < _trackedClusterIds.size(); i++) {
-      _clusterListContains[i] = factory.ithVar(idx);
-      _bitNames.put(idx, "cluster list contains " + _trackedClusterIds.get(i));
-      idx++;
-    }
-
-    _trackedRouterIds = loopTracking.routerIds();
-    _originator =
-        new BDDDomain<>(
-            factory,
-            IntStream.range(-1, _trackedRouterIds.size()).boxed().collect(Collectors.toList()),
-            idx);
-    len = _originator.getInteger().size();
-    addBitNames("originator", len, idx, false);
-    idx += len;
 
     _asPathLength = MutableBDDInteger.makeFromIndex(factory, 4, idx, false);
     addBitNames("asPathLength", 4, idx, false);

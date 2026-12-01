@@ -14,6 +14,7 @@ import static org.junit.Assert.assertTrue;
 import com.google.common.collect.ImmutableSortedMap;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -277,31 +278,45 @@ public class NetworkInfoTest {
     TransferBDD tbdd =
         new TransferBDD(getConfigAtomicPredicates(Set.of(), Set.of(), configs.values()));
     BDDRoute route = tbdd.getOriginalRoute();
-    Set<Integer> excuseVars = new HashSet<>();
-    for (BDD v : route.getAsPathContains()) {
-      excuseVars.add(v.var());
-    }
-    for (BDD v : route.getAsPathContainsConfed()) {
-      excuseVars.add(v.var());
-    }
-    excuseVars.add(route.getReceivedFromRrClient().var());
-    for (BDD v : route.getClusterListContains()) {
-      excuseVars.add(v.var());
-    }
-    for (int v : route.getOriginator().support().scanSet()) {
-      excuseVars.add(v);
-    }
-    for (int v : route.getAsPathLength().support().scanSet()) {
-      excuseVars.add(v);
-    }
-    // the network's route reflection gives the route cluster-list variables to order
+    // the excuse variables and the AS-path length, in the order they come first, then the
+    // communities
+    List<Set<Integer>> groups = new ArrayList<>();
+    groups.add(Set.of(route.getReceivedFromRrClient().var()));
+    groups.add(supportVars(route.getOriginator().support()));
+    groups.add(vars(route.getClusterListContains()));
+    groups.add(vars(route.getAsPathContains()));
+    groups.add(vars(route.getAsPathContainsConfed()));
+    groups.add(supportVars(route.getAsPathLength().support()));
+    groups.add(vars(route.getCommunityAtomicPredicates()));
+    // the network's route reflection and sessions give the route these variables to order
     assertNotEquals(0, route.getClusterListContains().length);
+    assertNotEquals(0, route.getAsPathContains().length);
+    assertFalse(route.getOriginator().support().isOne());
     BDDFactory factory = tbdd.getFactory();
-    for (int level = 0; level < excuseVars.size(); level++) {
-      assertTrue(
-          "level " + level + " holds an excuse variable",
-          excuseVars.contains(factory.level2Var(level)));
+    int level = 0;
+    for (Set<Integer> group : groups) {
+      Set<Integer> atLevels = new HashSet<>();
+      for (int i = 0; i < group.size(); i++) {
+        atLevels.add(factory.level2Var(level++));
+      }
+      assertEquals("variables at levels up to " + level, group, atLevels);
     }
+  }
+
+  private static Set<Integer> vars(BDD[] bdds) {
+    Set<Integer> vars = new HashSet<>();
+    for (BDD bdd : bdds) {
+      vars.add(bdd.var());
+    }
+    return vars;
+  }
+
+  private static Set<Integer> supportVars(BDD support) {
+    Set<Integer> vars = new HashSet<>();
+    for (int v : support.scanSet()) {
+      vars.add(v);
+    }
+    return vars;
   }
 
   @Test

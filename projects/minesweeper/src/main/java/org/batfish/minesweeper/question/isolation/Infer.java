@@ -62,7 +62,9 @@ public class Infer {
   private final Map<Tuple<String,RoutingPolicy>, List<TransferReturn>> computedPathsCache = new HashMap<>();
 
   /// BGP's own processing of routes over each session, and the steps built from it, per edge
-  private final BgpSteps bgpSteps;
+  private BgpSteps bgpSteps;
+  /// Whether routes that BGP's loop prevention drops are excused (see withoutLoopPrevention)
+  private boolean loopPrevention = true;
   private final Map<Edge, RouteStep> sendSteps = new HashMap<>();
   private final Map<Edge, RouteStep> sentProtocolSteps = new HashMap<>();
   private final Map<Edge, List<RouteStep>> postExportSteps = new HashMap<>();
@@ -270,6 +272,17 @@ public class Infer {
     careSetsWanted = true;
   }
 
+  /// Leaves BGP's loop prevention out of inference: no route is excused because a receiver would
+  /// drop it for its AS path, cluster list or originator ID (see BgpSteps.receive), and no care
+  /// sets are computed, since they describe only the state loop prevention uses (and the protocol).
+  /// Without those excuses, inferred invariants are stronger, so verification stays sound, but it
+  /// can report violations that only loop prevention rules out. It saves the cost of the excuses
+  /// and care sets where loop prevention cannot matter to the property. Call before run.
+  public void withoutLoopPrevention() {
+    loopPrevention = false;
+    bgpSteps = new BgpSteps(tbdd, false);
+  }
+
   /// The care set at each location the forward analysis covers (false where no route can reach),
   /// once run has computed them (see useCareSets); empty otherwise
   @VisibleForTesting
@@ -463,7 +476,7 @@ public class Infer {
   public Result run(boolean pushFalse) {
     inferred.clear();
     working.clear();
-    if (careSetsWanted) {
+    if (careSetsWanted && loopPrevention) {
       if (careSets != null) {
         Set<CareSet> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
         distinct.addAll(careSets.values());

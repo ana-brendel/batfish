@@ -14,11 +14,13 @@ import static org.junit.Assert.assertTrue;
 import com.google.common.collect.ImmutableSortedMap;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import net.sf.javabdd.BDD;
@@ -58,6 +60,7 @@ import org.batfish.minesweeper.question.verificationutilities.Location;
 import org.batfish.minesweeper.question.verificationutilities.NetworkInfo;
 import org.batfish.minesweeper.question.verificationutilities.Node;
 import org.batfish.minesweeper.question.verificationutilities.RouteStep;
+import org.batfish.minesweeper.question.verificationutilities.Setup;
 import org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.Networkv2;
 import org.batfish.minesweeper.question.verificationutilities.TestConfigConstructionUtils.NodeRecord;
 import org.junit.Before;
@@ -336,10 +339,26 @@ public class InferLoopPreventionTest {
 
   /// Whether inference verifies that every route at node satisfies the given property
   private boolean holdsAt(Networkv2 net, NodeRecord node, BDD property) {
+    return holdsAt(net, node, property, true);
+  }
+
+  /// Whether inference verifies that every route at node satisfies the given property, modeling
+  /// BGP's loop prevention only if loopPrevention is true (see Infer.withoutLoopPrevention)
+  private boolean holdsAt(Networkv2 net, NodeRecord node, BDD property, boolean loopPrevention) {
     NetworkInfo info = net.getInfo(PREFIX_SPACE);
     Infer infer = info.toInfer();
+    if (!loopPrevention) {
+      infer.withoutLoopPrevention();
+    }
     infer.addProperty(node.instantiate(info), new Invariant(net.tbdd(), property));
     return infer.run().verified;
+  }
+
+  /// The property that no route carries 2:2
+  private static BDD noTag(Networkv2 net) {
+    return Invariant.clauseBuilder()
+        .setCommunities(new RegexConstraints(List.of(RegexConstraint.parse("!" + COMM))))
+        .build(net.tbdd(), net.template());
   }
 
   /// Whether inference verifies that no route at node has the given local preference
@@ -362,6 +381,19 @@ public class InferLoopPreventionTest {
     session(a, b);
     export(b, a, TAG);
     assertTrue(noTagAt(build(), a));
+  }
+
+  @Test
+  public void loopedRouteIsNotExcusedWithoutLoopPrevention() {
+    // as in loopedRouteIsExcused, but a's AS-path loop check is left out, so the tagged routes b
+    // sends back to a count
+    NodeRecord a = router("a", 1);
+    NodeRecord b = router("b", 2);
+    external(a, "100.0.0.1", 100);
+    session(a, b);
+    export(b, a, TAG);
+    Networkv2 net = build();
+    assertFalse(holdsAt(net, a, noTag(net), false));
   }
 
   @Test
@@ -440,6 +472,21 @@ public class InferLoopPreventionTest {
     session(b, c);
     export(b, c, TAG);
     assertTrue(noTagAt(build(), c));
+  }
+
+  @Test
+  public void ibgpRelayingIsModeledWithoutLoopPrevention() {
+    // as in ibgpRouteIsNotRelayed: that b passes no iBGP route on is part of BGP's relaying rules,
+    // not of loop prevention, so it holds either way
+    NodeRecord a = router("a", 1);
+    NodeRecord b = router("b", 1);
+    NodeRecord c = router("c", 1);
+    external(a, "100.0.0.1", 100);
+    session(a, b);
+    session(b, c);
+    export(b, c, TAG);
+    Networkv2 net = build();
+    assertTrue(holdsAt(net, c, noTag(net), false));
   }
 
   @Test
@@ -565,6 +612,96 @@ public class InferLoopPreventionTest {
     reflector(rr2, 1);
     client(rr1, a);
     assertTrue(noTagAt(build(), rr2));
+  }
+
+  @Test
+  public void reflectorsInOneClusterAcceptEachOthersReflectionsWithoutLoopPrevention() {
+    // as in reflectorsInOneClusterDropEachOthersReflections, but rr2's cluster-list check is left
+    // out
+    NodeRecord a = router("a", 1);
+    NodeRecord rr1 = router("rr1", 1);
+    NodeRecord rr2 = router("rr2", 1);
+    external(a, "100.0.0.1", 100);
+    session(a, rr1);
+    session(rr1, rr2);
+    export(rr1, rr2, TAG);
+    reflector(rr1, 1);
+    reflector(rr2, 1);
+    client(rr1, a);
+    Networkv2 net = build();
+    assertFalse(holdsAt(net, rr2, noTag(net), false));
+  }
+
+  @Test
+  public void noCareSetsWithoutLoopPrevention() {
+    // care sets describe only the state loop prevention uses, so none are computed without it
+    NodeRecord a = router("a", 1);
+    NodeRecord rr = router("rr", 1);
+    external(a, "100.0.0.1", 100);
+    session(a, rr);
+    reflector(rr, 1);
+    client(rr, a);
+    Networkv2 net = build();
+    NetworkInfo info = net.getInfo(PREFIX_SPACE);
+    Infer infer = info.toInfer();
+    infer.useCareSets();
+    infer.withoutLoopPrevention();
+    infer.addProperty(rr.instantiate(info), new Invariant(net.tbdd(), noTag(net)));
+    infer.run();
+    assertTrue(infer.getCareSets().isEmpty());
+  }
+
+  @Test
+  public void noLoopStateIsTrackedOnRequest() {
+    // with loop prevention left out, symbolic routes need none of its state
+    NodeRecord a = router("a", 1);
+    NodeRecord rr = router("rr", 2);
+    external(a, "100.0.0.1", 100);
+    session(a, rr);
+    reflector(rr, 1);
+    client(rr, a);
+    build();
+    Map<Configuration, Collection<RoutingPolicy>> policies = new HashMap<>();
+    configs.values().forEach(c -> policies.put(c, c.getRoutingPolicies().values()));
+    assertEquals(
+        BgpLoopTracking.NONE,
+        getConfigAtomicPredicates(Set.of(RegexConstraint.parse(COMM)), Set.of(), policies, false)
+            .getLoopTracking());
+    assertFalse(
+        getConfigAtomicPredicates(Set.of(RegexConstraint.parse(COMM)), Set.of(), policies, true)
+            .getLoopTracking()
+            .ases()
+            .isEmpty());
+  }
+
+  @Test
+  public void displayedInvariantLeavesOutLoopExcuses() {
+    // a's invariant "no 2:2, or the AS path contains AS 1" excuses routes a's loop check drops; the
+    // table shows the requirement on every route whatever its loop state, rather than projecting
+    // the loop state away existentially, which would show no requirement at all
+    NodeRecord a = router("a", 1);
+    NodeRecord b = router("b", 2);
+    external(a, "100.0.0.1", 100);
+    session(a, b);
+    Networkv2 net = build();
+    NetworkInfo info = net.getInfo(PREFIX_SPACE);
+    BDD excused = noTag(net).orWith(net.tbdd().getOriginalRoute().getAsPathContains(1L).id());
+    Location location = a.instantiate(info);
+    IsolationResult result =
+        new IsolationResult(
+            info,
+            false,
+            Map.of(),
+            Map.of(),
+            Map.of(location, new Invariant(net.tbdd(), excused)),
+            Set.of(),
+            Optional.empty());
+    List<String> shown =
+        result.getAnswerElementAll("").getRowsList().stream()
+            .filter(row -> row.getString(Setup.LOCATION_RELEVANCE_COL).equals("Internal Location"))
+            .map(row -> row.getString(Setup.INFERRED_INVARIANTS_COL))
+            .toList();
+    assertEquals(List.of("!comm(2:2)"), shown);
   }
 
   @Test

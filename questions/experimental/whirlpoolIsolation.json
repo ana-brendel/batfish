@@ -9,6 +9,7 @@
   "exact_communities": "${exact_communities}",
   "isolate_violations": "${isolate_violations}",
   "compute_data_plane": "${compute_data_plane}",
+  "loop_prevention": "${loop_prevention}",
   "instance": {
     "description": "...",
     "instanceName": "whirlpoolIsolation",
@@ -21,7 +22,8 @@
       "default_assumption",
       "exact_communities",
       "isolate_violations",
-      "compute_data_plane"
+      "compute_data_plane",
+      "loop_prevention"
     ],
     "tags": [
       "routing"
@@ -74,6 +76,12 @@
         "type": "boolean",
         "optional": true,
         "displayName": "Computes the data plane"
+      },
+      "loop_prevention": {
+        "description": "Flag indicating if inference models BGP's loop prevention (default true). Without it, inference is cheaper and still sound, but can report violations that only loop prevention rules out.",
+        "type": "boolean",
+        "optional": true,
+        "displayName": "Model loop prevention"
       }
     }
   }

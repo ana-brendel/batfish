@@ -771,6 +771,29 @@ public class NetworkInfo {
       @Nullable Invariant.Builder defaultIncoming,
       boolean exact_communities,
       boolean computeDataPlane) {
+    this(
+        batfish,
+        snapshot,
+        communityRegexes,
+        asPathRegexes,
+        defaultIncoming,
+        exact_communities,
+        computeDataPlane,
+        true);
+  }
+
+  /// As above; symbolic routes track the state BGP's loop prevention uses only if trackLoopState
+  /// is true (see Setup.loopTracking). An analysis that leaves loop prevention out needs none of
+  /// it, and tracking it costs variables in every symbolic route.
+  public NetworkInfo(
+      @Nonnull IBatfish batfish,
+      @Nonnull NetworkSnapshot snapshot,
+      @Nonnull Set<RegexConstraint> communityRegexes,
+      @Nonnull Set<RegexConstraint> asPathRegexes,
+      @Nullable Invariant.Builder defaultIncoming,
+      boolean exact_communities,
+      boolean computeDataPlane,
+      boolean trackLoopState) {
     SpecifierContext context = batfish.specifierContext(snapshot);
     if (context == null) {
       throw new BatfishException("Cannot get the SpecifierContext from snapshot");
@@ -922,7 +945,8 @@ public class NetworkInfo {
     finishConfederations();
 
     ConfigAtomicPredicates configAtomicPredicates =
-        getConfigAtomicPredicates(communityRegexes, asPathRegexes, relevantPolicies);
+        getConfigAtomicPredicates(
+            communityRegexes, asPathRegexes, relevantPolicies, trackLoopState);
 
     this.tbdd = new TransferBDD(configAtomicPredicates);
     this.exact_communities = exact_communities;

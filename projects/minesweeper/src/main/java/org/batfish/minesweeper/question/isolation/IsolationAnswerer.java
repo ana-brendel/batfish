@@ -33,6 +33,7 @@ public final class IsolationAnswerer extends Answerer {
   private final boolean _exact_communities;
   private final boolean _compute_data_plane;
   private final boolean _isolate_violations;
+  private final boolean _loop_prevention;
 
   public IsolationAnswerer(IsolationQuestion question, IBatfish batfish) {
     super(question, batfish);
@@ -40,6 +41,7 @@ public final class IsolationAnswerer extends Answerer {
     _exact_communities = question.get_exact_communities();
     _isolate_violations = question.get_isolate_violations();
     _compute_data_plane = question.get_compute_data_plane();
+    _loop_prevention = question.get_loop_prevention();
 
     // we take target property and corresponding locations as two lists with
     // corresponding inputs
@@ -108,9 +110,16 @@ public final class IsolationAnswerer extends Answerer {
 
   /// Driving function to run complete invariant inference and refinement (if applicable)
   public static IsolationResult run(NetworkInfo info, Map<Location, Invariant.Builder> targets) {
+    return run(info, targets, true);
+  }
+
+  /// Runs inference for the targets, modeling BGP's loop prevention if loopPrevention is true
+  /// (see Infer.withoutLoopPrevention)
+  public static IsolationResult run(
+      NetworkInfo info, Map<Location, Invariant.Builder> targets, boolean loopPrevention) {
     // Set up and run the invariant inference
     Infer inference = info.toInfer();
-    inference.useCareSets();
+    configureLoopPrevention(inference, loopPrevention);
     targets.forEach(
         (loc, builder) ->
             inference.addProperty(loc, info.buildInvariant(loc, builder, true, false)));
@@ -129,6 +138,15 @@ public final class IsolationAnswerer extends Answerer {
         result.counter);
   }
 
+  /// With loop prevention, inference uses care sets (see Infer.useCareSets); without it, neither
+  static void configureLoopPrevention(Infer inference, boolean loopPrevention) {
+    if (loopPrevention) {
+      inference.useCareSets();
+    } else {
+      inference.withoutLoopPrevention();
+    }
+  }
+
   @Override
   public AnswerElement answer(NetworkSnapshot snapshot) {
     LOGGER.info("Within the answerer for safety verification.");
@@ -142,7 +160,8 @@ public final class IsolationAnswerer extends Answerer {
             _asPathRegexes,
             _default_assumption,
             _exact_communities,
-            _compute_data_plane);
+            _compute_data_plane,
+            _loop_prevention);
     LOGGER.info("Constructed Verification.NetworkInfo object");
 
     LOGGER.info("Adding any provided assumptions to the NetworkInfo object");
@@ -176,11 +195,13 @@ public final class IsolationAnswerer extends Answerer {
                             info.locationStr(loc));
                       }
                     }));
-    IsolationResult result = run(info, targetBuilders);
+    IsolationResult result = run(info, targetBuilders, _loop_prevention);
 
     // potential special case to more efficiently isolate violations (if multiple targets), unused
     Optional<String> violations =
-        _isolate_violations ? ViolationAnalysis.run(info, result) : Optional.empty();
+        _isolate_violations
+            ? ViolationAnalysis.run(info, result, _loop_prevention)
+            : Optional.empty();
 
     LOGGER.info("Completed analysis. Working on displaying results...");
 

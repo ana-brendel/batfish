@@ -48,6 +48,7 @@ public class ReachabilityAnswerer extends Answerer {
   private final @Nullable Location.Builders _ingress;
   private final boolean _exact_communities;
   private final boolean _compute_data_plane;
+  private final boolean _interference_loop_prevention;
 
   public ReachabilityAnswerer(ReachabilityQuestion question, IBatfish batfish) {
     super(question, batfish);
@@ -57,6 +58,7 @@ public class ReachabilityAnswerer extends Answerer {
     _ingress = question.get_ingress();
     _exact_communities = question.get_exact_communities();
     _compute_data_plane = question.get_compute_data_plane();
+    _interference_loop_prevention = question.get_interference_loop_prevention();
 
     // this is added because the assumptions are taken as two lists with corresponding inputs
     List<Invariant.Builder> invAssumptions =
@@ -144,7 +146,8 @@ public class ReachabilityAnswerer extends Answerer {
                   }
                 });
       }
-      return run(info, _prefix, target.getKey(), target.getValue(), origins);
+      return run(
+          info, _prefix, target.getKey(), target.getValue(), origins, _interference_loop_prevention);
     }
   }
 
@@ -154,6 +157,19 @@ public class ReachabilityAnswerer extends Answerer {
       Location location,
       Invariant target,
       Set<Edge> ingress) {
+    return run(info, prefix, location, target, ingress, true);
+  }
+
+  /// Searches for a good path and checks it for interference, modeling BGP's loop prevention in the
+  /// interference check only if interferenceLoopPrevention is true (see Infer.withoutLoopPrevention).
+  /// The search for a good path always models it.
+  public static TableAnswerElement run(
+      NetworkInfo info,
+      PrefixSpace prefix,
+      Location location,
+      Invariant target,
+      Set<Edge> ingress,
+      boolean interferenceLoopPrevention) {
     LOGGER.info("Searching for a good path (via checking shortest path from ingresses)...");
     Map<Tuple<String,RoutingPolicy>, List<TransferReturn>> computedPathsCache = new HashMap<>();
     PathExploration exploration =
@@ -211,7 +227,11 @@ public class ReachabilityAnswerer extends Answerer {
       Path weakenedPathConstraints = goodPath;
       Infer inference = info.toInfer();
       inference.restrictToPrefix(prefix);
-      inference.useCareSets();
+      if (interferenceLoopPrevention) {
+        inference.useCareSets();
+      } else {
+        inference.withoutLoopPrevention();
+      }
       inference.addPreferenceRestrictions(reachableGood);
 
       /// IN PROGRESS: commented out code attempts to weaken the reachability constraints

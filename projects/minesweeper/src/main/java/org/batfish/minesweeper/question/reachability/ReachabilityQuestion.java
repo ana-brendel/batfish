@@ -30,6 +30,7 @@ public final class ReachabilityQuestion extends Question {
   private static final String PROP_INGRESS = "ingress";
   private static final String PROP_EXACT_COMM = "exact_communities";
   private static final String PROP_COMPUTE_DATA_PLANE = "compute_data_plane";
+  private static final String PROP_INTERFERENCE_LOOP_PREVENTION = "interference_loop_prevention";
 
   private final @Nonnull PrefixSpace _prefix;
   private final @Nonnull Map<Location.Builder, Invariant.Builder> _target = new HashMap<>();
@@ -39,9 +40,10 @@ public final class ReachabilityQuestion extends Question {
   private final Location.Builders _ingress;
   private final boolean _exact_communities;
   private final boolean _compute_data_plane;
+  private final boolean _interference_loop_prevention;
 
   public ReachabilityQuestion() {
-    this(DEFAULT_PREFIX, null, null, null, null, null, null, false, false);
+    this(DEFAULT_PREFIX, null, null, null, null, null, null, false, false, true);
   }
 
   private ReachabilityQuestion(
@@ -53,7 +55,8 @@ public final class ReachabilityQuestion extends Question {
       @Nullable Invariant.Builder default_assumption,
       @Nullable Location.Builders ingress,
       boolean exact_communities,
-      boolean compute_data_plane) {
+      boolean compute_data_plane,
+      boolean interference_loop_prevention) {
     if (target != null && location != null) {
       _target.put(location, target);
     }
@@ -64,6 +67,7 @@ public final class ReachabilityQuestion extends Question {
     _ingress = ingress;
     _exact_communities = exact_communities;
     _compute_data_plane = compute_data_plane;
+    _interference_loop_prevention = interference_loop_prevention;
   }
 
   @JsonCreator
@@ -76,7 +80,9 @@ public final class ReachabilityQuestion extends Question {
       @JsonProperty(PROP_DEFAULT_ASSUMPTION) Invariant.Builder default_assumption,
       @JsonProperty(PROP_INGRESS) Location.Builders ingress,
       @JsonProperty(PROP_EXACT_COMM) @Nullable Boolean exact_community,
-      @JsonProperty(PROP_COMPUTE_DATA_PLANE) @Nullable Boolean compute_data_plane) {
+      @JsonProperty(PROP_COMPUTE_DATA_PLANE) @Nullable Boolean compute_data_plane,
+      @JsonProperty(PROP_INTERFERENCE_LOOP_PREVENTION) @Nullable
+          Boolean interference_loop_prevention) {
     return new ReachabilityQuestion(
         prefix,
         target,
@@ -86,7 +92,8 @@ public final class ReachabilityQuestion extends Question {
         default_assumption,
         ingress,
         exact_community != null && exact_community,
-        compute_data_plane != null && compute_data_plane);
+        compute_data_plane != null && compute_data_plane,
+        interference_loop_prevention == null || interference_loop_prevention);
   }
 
   @Nonnull
@@ -128,6 +135,15 @@ public final class ReachabilityQuestion extends Question {
 
   public boolean get_compute_data_plane() {
     return _compute_data_plane;
+  }
+
+  /// Whether the interference check models BGP's loop prevention (on by default; see
+  /// Infer.withoutLoopPrevention). Without it, the interference check is cheaper and still sound,
+  /// but can report interference that only loop prevention rules out. The search for a good path
+  /// models loop prevention regardless, since a path that loop prevention would cut is not a good
+  /// path.
+  public boolean get_interference_loop_prevention() {
+    return _interference_loop_prevention;
   }
 
   @JsonIgnore

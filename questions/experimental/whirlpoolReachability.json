@@ -10,6 +10,7 @@
   "ingress": "${ingress}",
   "exact_communities": "${exact_communities}",
   "compute_data_plane": "${compute_data_plane}",
+  "interference_loop_prevention": "${interference_loop_prevention}",
   "instance": {
     "description": "...",
     "instanceName": "whirlpoolReachability",
@@ -23,7 +24,8 @@
       "default_assumption",
       "ingress",
       "exact_communities",
-      "compute_data_plane"
+      "compute_data_plane",
+      "interference_loop_prevention"
     ],
     "tags": [
       "routing"
@@ -82,6 +84,12 @@
         "type": "boolean",
         "optional": true,
         "displayName": "Computes the data plane"
+      },
+      "interference_loop_prevention": {
+        "description": "Flag indicating if the interference check models BGP's loop prevention (default true). Without it, the interference check is cheaper and still sound, but can report interference that only loop prevention rules out. The search for a good path always models loop prevention.",
+        "type": "boolean",
+        "optional": true,
+        "displayName": "Model loop prevention in the interference check"
       }
     }
   }

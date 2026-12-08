@@ -24,6 +24,7 @@ public final class IsolationQuestion extends Question {
   private static final String PROP_ISOLATE_VIOLATIONS = "isolate_violations";
   private static final String PROP_COMPUTE_DATA_PLANE = "compute_data_plane";
   private static final String PROP_EXACT_COMM = "exact_communities";
+  private static final String PROP_LOOP_PREVENTION = "loop_prevention";
 
   //  private final @Nonnull Map<Location.Builder, Invariant.Builder> _targets = new HashMap<>();
   private final Location.Builders _location;
@@ -34,9 +35,10 @@ public final class IsolationQuestion extends Question {
   private final boolean _isolate_violations;
   private final boolean _compute_data_plane;
   private final boolean _exact_communities;
+  private final boolean _loop_prevention;
 
   public IsolationQuestion() {
-    this(null, null, null, null, null, false, false, false);
+    this(null, null, null, null, null, false, false, false, true);
   }
 
   public IsolationQuestion(
@@ -47,7 +49,8 @@ public final class IsolationQuestion extends Question {
       @Nullable Invariant.Builder default_assumption,
       boolean isolate_violations,
       boolean compute_data_plane,
-      boolean exact_communities) {
+      boolean exact_communities,
+      boolean loop_prevention) {
     checkArgument(
         location == null
             ? target == null
@@ -71,6 +74,7 @@ public final class IsolationQuestion extends Question {
     _isolate_violations = isolate_violations;
     _compute_data_plane = compute_data_plane;
     _exact_communities = exact_communities;
+    _loop_prevention = loop_prevention;
   }
 
   @JsonCreator
@@ -82,7 +86,8 @@ public final class IsolationQuestion extends Question {
       @JsonProperty(PROP_DEFAULT_ASSUMPTION) @Nullable Invariant.Builder default_assumption,
       @JsonProperty(PROP_EXACT_COMM) @Nullable Boolean exact_communities,
       @JsonProperty(PROP_ISOLATE_VIOLATIONS) @Nullable Boolean isolate_violations,
-      @JsonProperty(PROP_COMPUTE_DATA_PLANE) @Nullable Boolean compute_data_plane) {
+      @JsonProperty(PROP_COMPUTE_DATA_PLANE) @Nullable Boolean compute_data_plane,
+      @JsonProperty(PROP_LOOP_PREVENTION) @Nullable Boolean loop_prevention) {
     // default for show_all and refine is false (to run faster in default case)
     return new IsolationQuestion(
         target,
@@ -92,7 +97,8 @@ public final class IsolationQuestion extends Question {
         default_assumption,
         isolate_violations != null && isolate_violations,
         compute_data_plane != null && compute_data_plane,
-        exact_communities != null && exact_communities);
+        exact_communities != null && exact_communities,
+        loop_prevention == null || loop_prevention);
   }
 
   @Nonnull
@@ -115,6 +121,14 @@ public final class IsolationQuestion extends Question {
 
   public boolean get_exact_communities() {
     return _exact_communities;
+  }
+
+  /// Whether inference models BGP's loop prevention (on by default). Without it, no route is
+  /// excused because loop prevention would drop it, and neither loop-prevention state nor care sets
+  /// are computed: cheaper, and still sound, but violations that only loop prevention rules out
+  /// can be reported.
+  public boolean get_loop_prevention() {
+    return _loop_prevention;
   }
 
   @Nonnull

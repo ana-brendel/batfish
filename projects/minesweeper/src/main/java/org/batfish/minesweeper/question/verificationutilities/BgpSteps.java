@@ -30,10 +30,19 @@ import org.batfish.minesweeper.question.verificationutilities.RouteStep.Case;
 public final class BgpSteps {
   private final @Nonnull BDDFactory _factory;
   private final @Nonnull BDDRoute _route;
+  private final boolean _loopPrevention;
 
   public BgpSteps(@Nonnull TransferBDD tbdd) {
+    this(tbdd, true);
+  }
+
+  /// With loopPrevention false, the receiver drops no route for its AS path, cluster list or
+  /// originator ID (see receive). Leaving those drops out only means more routes reach a location,
+  /// so an analysis stays sound, but it may report violations that loop prevention rules out.
+  public BgpSteps(@Nonnull TransferBDD tbdd, boolean loopPrevention) {
     _factory = tbdd.getFactory();
     _route = tbdd.getOriginalRoute();
+    _loopPrevention = loopPrevention;
   }
 
   /// The sender's processing of a route before its export policy, for routes sent over the edge:
@@ -266,12 +275,17 @@ public final class BgpSteps {
   ///   from one of the receiver's route-reflector clients. If the session's type is unknown, it may
   ///   be either.
   ///
+  /// Without loop prevention (see the constructor), only the second applies.
+  ///
   /// The loop-prevention state is known only as far as the model updates it (see
   /// BDDRoute.getAsPathContains): routes entering the network can have any values for it, so an
   /// incoming route is dropped whenever that state says so, whatever an assumption on its AS-path
   /// regexes says.
   public @Nonnull RouteStep receive(@Nonnull Edge edge) {
     BDD dropped = _factory.zero();
+    if (!_loopPrevention) {
+      return new RouteStep(_factory, dropped, protocolCases(edge.sessionProtocol(), edge));
+    }
     Long receiverAs = edge.getDstAs();
     if (receiverAs != null && !edge.dstAllowsLocalAsIn()) {
       BDD contains = _route.getAsPathContains(receiverAs);

@@ -18,9 +18,9 @@ public class ViolationAnalysis {
   private static final Logger LOGGER = LogManager.getLogger(ViolationAnalysis.class);
 
   private static boolean batchHasViolation(
-      NetworkInfo info, List<Map.Entry<Location, Invariant>> batch) {
+      NetworkInfo info, List<Map.Entry<Location, Invariant>> batch, boolean loopPrevention) {
     Infer inference = info.toInfer();
-    inference.useCareSets();
+    IsolationAnswerer.configureLoopPrevention(inference, loopPrevention);
     batch.forEach(entry -> inference.addProperty(entry.getKey(), entry.getValue().copy()));
     Infer.Result verification = inference.run(false); // don't need to log each iteration
     verification.invariants.values().forEach(Invariant::free);
@@ -28,12 +28,12 @@ public class ViolationAnalysis {
   }
 
   private static Set<Location> findViolations(
-      NetworkInfo info, List<Map.Entry<Location, Invariant>> batch) {
+      NetworkInfo info, List<Map.Entry<Location, Invariant>> batch, boolean loopPrevention) {
     Set<Location> result = new HashSet<>();
     if (batch.isEmpty()) {
       return result;
     } else if (batch.size() == 1) {
-      if (batchHasViolation(info, batch)) {
+      if (batchHasViolation(info, batch, loopPrevention)) {
         assert batch.stream().findFirst().isPresent();
         result.add(batch.stream().findFirst().get().getKey());
       }
@@ -42,17 +42,20 @@ public class ViolationAnalysis {
       int half = batch.size() / 2; // integer division
       List<Map.Entry<Location, Invariant>> batch1 = batch.subList(0, half);
       List<Map.Entry<Location, Invariant>> batch2 = batch.subList(half, batch.size());
-      if (batchHasViolation(info, batch1)) {
-        result.addAll(findViolations(info, batch1));
+      if (batchHasViolation(info, batch1, loopPrevention)) {
+        result.addAll(findViolations(info, batch1, loopPrevention));
       }
-      if (batchHasViolation(info, batch2)) {
-        result.addAll(findViolations(info, batch2));
+      if (batchHasViolation(info, batch2, loopPrevention)) {
+        result.addAll(findViolations(info, batch2, loopPrevention));
       }
       return result;
     }
   }
 
-  public static Optional<String> run(NetworkInfo info, IsolationResult result) {
+  /// Isolates the targets that are violated independently, modeling BGP's loop prevention if
+  /// loopPrevention is true (see Infer.withoutLoopPrevention)
+  public static Optional<String> run(
+      NetworkInfo info, IsolationResult result, boolean loopPrevention) {
     // if there is an explicit counterexample (inferred false) then we can just report that
     if (1 < result.targets().size()
         && !result.checks().isEmpty()
@@ -61,7 +64,8 @@ public class ViolationAnalysis {
       Set<Location> violations =
           findViolations(
               info,
-              result.targets().entrySet().stream().sorted(Map.Entry.comparingByKey()).toList());
+              result.targets().entrySet().stream().sorted(Map.Entry.comparingByKey()).toList(),
+              loopPrevention);
       LOGGER.info("Finished violation isolation.");
       if (violations.isEmpty()) {
         return Optional.of("PROPERTY INDEPENDENTLY HOLDS AT EACH LOCATION");
@@ -71,7 +75,8 @@ public class ViolationAnalysis {
                 info,
                 result.targets().entrySet().stream()
                     .filter(e -> !violations.contains(e.getKey()))
-                    .toList());
+                    .toList(),
+                loopPrevention);
         if (!check) {
           Set<String> strings =
               violations.stream().map(info::locationStr).collect(Collectors.toSet());

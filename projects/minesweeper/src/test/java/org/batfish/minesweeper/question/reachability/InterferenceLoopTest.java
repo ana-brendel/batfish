@@ -192,6 +192,12 @@ public class InterferenceLoopTest {
   /// Runs the reachability query for a route with 1:1 at the target; returns (good path,
   /// interference)
   private Pair<Boolean, Boolean> run(Networkv2 net, NodeRecord target) {
+    return run(net, target, true);
+  }
+
+  /// As above, modeling BGP's loop prevention in the interference check only if loopPrevention is
+  /// true
+  private Pair<Boolean, Boolean> run(Networkv2 net, NodeRecord target, boolean loopPrevention) {
     NetworkInfo info = net.getInfo(PREFIX_SPACE);
     Invariant tagged =
         new Invariant(
@@ -200,7 +206,8 @@ public class InterferenceLoopTest {
                 .setCommunities(new RegexConstraints(List.of(RegexConstraint.parse(COMM))))
                 .build(net.tbdd(), net.template()));
     TableAnswerElement result =
-        ReachabilityAnswerer.run(info, PREFIX_SPACE, target.instantiate(info), tagged, Set.of());
+        ReachabilityAnswerer.run(
+            info, PREFIX_SPACE, target.instantiate(info), tagged, Set.of(), loopPrevention);
     boolean goodPath = false;
     boolean interference = false;
     for (Row row : result.getRowsList()) {
@@ -224,6 +231,22 @@ public class InterferenceLoopTest {
     Pair<Boolean, Boolean> res = run(build(), t);
     assertTrue(res.getLeft());
     assertFalse(res.getRight());
+  }
+
+  @Test
+  public void directEchoInterferesWithoutLoopPrevention() {
+    // as in directEcho, but the interference check leaves out a's AS-path loop check, so the
+    // stripped route b sends back counts as interference; the good path is still found
+    NodeRecord a = router("a", 1);
+    NodeRecord b = router("b", 2);
+    NodeRecord t = router("t", 3);
+    external(a, "100.0.0.1", 100, TAG);
+    session(a, b);
+    session(b, t);
+    strips(b, a);
+    Pair<Boolean, Boolean> res = run(build(), t, false);
+    assertTrue(res.getLeft());
+    assertTrue(res.getRight());
   }
 
   @Test

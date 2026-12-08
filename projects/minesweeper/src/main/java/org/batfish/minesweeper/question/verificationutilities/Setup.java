@@ -82,6 +82,16 @@ public class Setup {
       Set<RegexConstraint> communityRegexes,
       Set<RegexConstraint> asPathRegexes,
       Map<Configuration, Collection<RoutingPolicy>> configAndPolicies) {
+    return getConfigAtomicPredicates(communityRegexes, asPathRegexes, configAndPolicies, true);
+  }
+
+  /// Returns relevant ConfigAtomicPredicates for the policies present in the map, tracking BGP's
+  /// loop-prevention state (see loopTracking) only if trackLoopState is true
+  public static ConfigAtomicPredicates getConfigAtomicPredicates(
+      Set<RegexConstraint> communityRegexes,
+      Set<RegexConstraint> asPathRegexes,
+      Map<Configuration, Collection<RoutingPolicy>> configAndPolicies,
+      boolean trackLoopState) {
     int policyCount =
         configAndPolicies.values().stream().map(Collection::size).reduce(0, Integer::sum);
     LOGGER.info("Policies in relevant configs: {}", policyCount);
@@ -91,7 +101,7 @@ public class Setup {
         asPathRegexes.stream()
             .map(RegexConstraint::getRegex)
             .collect(ImmutableSet.toImmutableSet()),
-        loopTracking(configAndPolicies.keySet()));
+        trackLoopState ? loopTracking(configAndPolicies.keySet()) : BgpLoopTracking.NONE);
   }
 
   /// The given configs that have a BGP process in their default VRF

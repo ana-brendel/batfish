@@ -4,6 +4,7 @@ import net.sf.javabdd.BDD;
 import org.batfish.datamodel.Bgpv4Route;
 import org.batfish.datamodel.table.Row;
 import org.batfish.datamodel.table.TableAnswerElement;
+import org.batfish.minesweeper.question.verificationutilities.BgpSteps;
 import org.batfish.minesweeper.question.verificationutilities.Invariant;
 import org.batfish.minesweeper.question.verificationutilities.Location;
 import org.batfish.minesweeper.question.verificationutilities.NetworkInfo;
@@ -27,6 +28,27 @@ public record IsolationResult(
     Map<Location, Invariant> results,
     Set<Location> allowingNoRoute,
     Optional<Infer.CounterExample> inferenceCounter) {
+
+  /// The inferred invariants as the table shows them, which the caller must free. An invariant can
+  /// test the state that BGP's loop prevention uses, and the protocol (BgpSteps.loopStateVars),
+  /// and with care sets it is stored relaxed outside the care set at its location (see
+  /// Infer.useCareSets). The display projects such variables away existentially (see BDDString),
+  /// which would show the weakest requirement over all their values, often "true", and every
+  /// location's care set would make its invariant distinct. So they are first quantified
+  /// universally: the table shows what a route must satisfy whatever loop state and protocol it can
+  /// have at the location. For an invariant stored as I|L or not rest (see Infer.CareSet), that is
+  /// "for every loop state, rest implies I|L". It implies the requirement on every route that can
+  /// reach the location, and is that requirement when it does not depend on the loop state.
+  private Map<Location, Invariant> displayedResults() {
+    BDD loopState = new BgpSteps(info.tbdd).loopStateVars();
+    Map<Location, Invariant> displayed = new HashMap<>();
+    results.forEach(
+        (location, invariant) ->
+            displayed.put(
+                location, new Invariant(info.tbdd, invariant.getBDD().forAll(loopState))));
+    loopState.free();
+    return displayed;
+  }
 
   private void addGroupsToTAE(
       TableAnswerElement tae,
@@ -89,6 +111,7 @@ public record IsolationResult(
   /// Gather the answer element needed for a question return
   public TableAnswerElement getAnswerElementAll(String violations) {
     Map<BDD, String> cache = new HashMap<>();
+    Map<Location, Invariant> shown = displayedResults();
     TableAnswerElement tae = new TableAnswerElement(metadata_safety());
 
     // added to try to isolate exact violations with verification failure
@@ -117,7 +140,7 @@ public record IsolationResult(
               if (targets.containsKey(loc)) {
                 if (!targetAdded.get()) { // we support one target or all going edges
                   String locationStr = targets.size() == 1 ? info.locationStr(loc) : "ALL-OUTGOING";
-                  addTargetToTAE(tae, locationStr, targets.get(loc), results.get(loc), cache);
+                  addTargetToTAE(tae, locationStr, targets.get(loc), shown.get(loc), cache);
                   targetAdded.set(true);
                 }
               } else {
@@ -130,12 +153,12 @@ public record IsolationResult(
                                 .toString(refinementOccurred, cache)
                             : "";
 
-                String inferred_str = results.get(loc).toString(true, cache);
+                String inferred_str = shown.get(loc).toString(true, cache);
                 if (inferred_str.equals("LIMIT (Complex BDD)") || inferred_str.isEmpty()) {
                   // String update = info.getRouteExampleStr(results.get(loc));
                   inferred_str =
                       stringLimits.computeIfAbsent(
-                          results.get(loc).getBDD(),
+                          shown.get(loc).getBDD(),
                           //  k -> update.isEmpty() ? "LIMIT (Complex BDD) [" + (stringLimits.size()
                           // + 1) + "]" : update);
                           k -> "LIMIT (Complex BDD) [" + (stringLimits.size() + 1) + "]");
@@ -176,6 +199,7 @@ public record IsolationResult(
     // last add the intermediate nodes
     addGroupsToTAE(tae, false, intermediateGroups);
 
+    shown.values().forEach(Invariant::free);
     return tae;
   }
 
@@ -183,6 +207,7 @@ public record IsolationResult(
   /// with assumptions and targets, only include intermediate invariants if false inferred
   public TableAnswerElement getAnswerElementLimited(String violations) {
     Map<BDD, String> cache = new HashMap<>();
+    Map<Location, Invariant> shown = displayedResults();
     TableAnswerElement tae = new TableAnswerElement(metadata_safety());
 
     // added to try to isolate exact violations with verification failure
@@ -196,11 +221,11 @@ public record IsolationResult(
           tae,
           info.locationStr(target.getKey()),
           target.getValue(),
-          results.get(target.getKey()),
+          shown.get(target.getKey()),
           cache);
     } else {
       // right now this means we provided all outgoing as target
-      addTargetToTAE(tae, "ALL-OUTGOING", target.getValue(), results.get(target.getKey()), cache);
+      addTargetToTAE(tae, "ALL-OUTGOING", target.getValue(), shown.get(target.getKey()), cache);
     }
 
     // if there is an inference counterexamples, return those
@@ -223,7 +248,7 @@ public record IsolationResult(
               (loc, assumption) -> {
                 if (results.containsKey(loc)) {
                   String assumption_str = assumption.toString(refinementOccurred, cache);
-                  String inferred_str = results.get(loc).toString(true, cache);
+                  String inferred_str = shown.get(loc).toString(true, cache);
                   String counterexample_str =
                       checks.containsKey(loc)
                           ? nonDefaultRoute(checks.get(loc))
@@ -240,6 +265,7 @@ public record IsolationResult(
       // add groupings to the table answer element
       addGroupsToTAE(tae, true, groupings);
     }
+    shown.values().forEach(Invariant::free);
     return tae;
   }
 }

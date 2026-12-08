@@ -88,6 +88,7 @@ public class InferLoopPreventionTest {
   private Map<NodeRecord, Map<Ip, PeerSpec>> neighbors;
   private Map<NodeRecord, Long> clusterIds;
   private Map<NodeRecord, Set<NodeRecord>> clients;
+  private Map<NodeRecord, Set<Ip>> outsideClients;
   private Set<NodeRecord> noClientToClient;
   private Map<NodeRecord, Long> confederations;
   private RoutingPolicy template;
@@ -100,6 +101,7 @@ public class InferLoopPreventionTest {
     neighbors = new HashMap<>();
     clusterIds = new HashMap<>();
     clients = new HashMap<>();
+    outsideClients = new HashMap<>();
     noClientToClient = new HashSet<>();
     confederations = new HashMap<>();
     nextRouter = 1;
@@ -188,6 +190,12 @@ public class InferLoopPreventionTest {
   /// Makes the client a route-reflector client of the reflector
   private void client(NodeRecord reflector, NodeRecord client) {
     clients.computeIfAbsent(reflector, k -> new HashSet<>()).add(client);
+  }
+
+  /// Makes the external neighbor at the given IP, outside the network, a route-reflector client of
+  /// the reflector
+  private void outsideClient(NodeRecord reflector, String ip) {
+    outsideClients.computeIfAbsent(reflector, k -> new HashSet<>()).add(Ip.parse(ip));
   }
 
   /// Turns off reflection between the router's route-reflector clients
@@ -283,9 +291,10 @@ public class InferLoopPreventionTest {
                                           .build())
                                   .setRouteReflectorClient(
                                       routerByIp.containsKey(ip)
-                                          && clients
+                                          ? clients
                                               .getOrDefault(node, Set.of())
-                                              .contains(routerByIp.get(ip)))
+                                              .contains(routerByIp.get(ip))
+                                          : outsideClients.getOrDefault(node, Set.of()).contains(ip))
                                   .setImportPolicy(spec.importPolicy())
                                   .setExportPolicy(spec.exportPolicy())
                                   .build())
@@ -794,6 +803,131 @@ public class InferLoopPreventionTest {
     BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
     assertEquals(List.of(1L), tracking.clusterIds());
     assertEquals(3, tracking.routerIds().size());
+  }
+
+  @Test
+  public void clusterIdsOfReflectorsWithOnlyOutsideClientsAreNotTracked() {
+    // rr's only client is outside the network, so a route rr reflects with its cluster ID either
+    // leaves the network or reaches a, which neither uses that cluster ID nor passes the route on
+    // over iBGP; and no route comes back over iBGP to the router that injected it
+    NodeRecord a = router("a", 1);
+    NodeRecord rr = router("rr", 1);
+    session(a, rr);
+    external(rr, "100.0.0.1", 1);
+    reflector(rr, 1);
+    outsideClient(rr, "100.0.0.1");
+    BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
+    assertEquals(List.of(), tracking.clusterIds());
+    assertEquals(List.of(), tracking.routerIds());
+  }
+
+  @Test
+  public void reflectionStateIsTrackedPerIbgpGroup() {
+    // AS 1 reflects within the network (a is rr1's client); AS 2's reflector rr2 serves only an
+    // outside client. eBGP resets the cluster list and originator, so only AS 1's state is tracked.
+    NodeRecord a = router("a", 1);
+    NodeRecord rr1 = router("rr1", 1);
+    NodeRecord b = router("b", 2);
+    NodeRecord rr2 = router("rr2", 2);
+    session(a, rr1);
+    session(b, rr2);
+    session(rr1, rr2);
+    external(rr2, "100.0.0.2", 2);
+    reflector(rr1, 1);
+    reflector(rr2, 2);
+    client(rr1, a);
+    outsideClient(rr2, "100.0.0.2");
+    BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
+    assertEquals(List.of(1L), tracking.clusterIds());
+    assertEquals(Set.of(a.getIp(), rr1.getIp()), Set.copyOf(tracking.routerIds()));
+  }
+
+  @Test
+  public void clusterIdsSharedAcrossAsesAreNotTracked() {
+    // rr1 and rr2 use the same cluster ID but are in different ASes, and eBGP clears the cluster
+    // list, so neither ever sees a route the other tagged
+    NodeRecord rr1 = router("rr1", 1);
+    NodeRecord rr2 = router("rr2", 2);
+    session(rr1, rr2);
+    external(rr1, "100.0.0.1", 1);
+    external(rr2, "100.0.0.2", 2);
+    reflector(rr1, 7);
+    reflector(rr2, 7);
+    outsideClient(rr1, "100.0.0.1");
+    outsideClient(rr2, "100.0.0.2");
+    BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
+    assertEquals(List.of(), tracking.clusterIds());
+    assertEquals(List.of(), tracking.routerIds());
+  }
+
+  @Test
+  public void everyReflectorsClusterIdsAreTrackedWithReflectionInTheNetwork() {
+    // rr1 has a client in the network, so routes can be reflected around the network and come back
+    // to any reflector, including rr2, whose only client is outside
+    NodeRecord a = router("a", 1);
+    NodeRecord rr1 = router("rr1", 1);
+    NodeRecord rr2 = router("rr2", 1);
+    session(a, rr1);
+    session(rr1, rr2);
+    external(rr2, "100.0.0.2", 1);
+    reflector(rr1, 1);
+    reflector(rr2, 2);
+    client(rr1, a);
+    outsideClient(rr2, "100.0.0.2");
+    BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
+    assertEquals(List.of(1L, 2L), tracking.clusterIds());
+  }
+
+  @Test
+  public void sharedClusterIdsOfReflectorsWithOnlyOutsideClientsAreTracked() {
+    // rr1 and rr2 share cluster ID 7, so rr2 drops the routes rr1 reflects to it; rr3's cluster ID
+    // is its own
+    NodeRecord rr1 = router("rr1", 1);
+    NodeRecord rr2 = router("rr2", 1);
+    NodeRecord rr3 = router("rr3", 1);
+    session(rr1, rr2);
+    session(rr1, rr3);
+    session(rr2, rr3);
+    external(rr1, "100.0.0.1", 1);
+    external(rr2, "100.0.0.2", 1);
+    external(rr3, "100.0.0.3", 1);
+    reflector(rr1, 7);
+    reflector(rr2, 7);
+    reflector(rr3, 9);
+    outsideClient(rr1, "100.0.0.1");
+    outsideClient(rr2, "100.0.0.2");
+    outsideClient(rr3, "100.0.0.3");
+    BgpLoopTracking tracking = build().tbdd().getConfigAtomicPredicates().getLoopTracking();
+    assertEquals(List.of(7L), tracking.clusterIds());
+  }
+
+  @Test
+  public void peerSharingTheClusterIdDropsReflectedRoutes() {
+    // r reflects its outside client's routes to r2, tagging them on export; r2 uses r's cluster ID,
+    // so it drops them, as Batfish does
+    NodeRecord r = router("r", 1);
+    NodeRecord r2 = router("r2", 1);
+    session(r, r2);
+    external(r, "100.0.0.1", 1);
+    reflector(r, 7);
+    reflector(r2, 7);
+    outsideClient(r, "100.0.0.1");
+    export(r, r2, TAG);
+    assertTrue(noTagAt(build(), r2));
+  }
+
+  @Test
+  public void peerWithAnotherClusterIdAcceptsReflectedRoutes() {
+    // control: with its own cluster ID, r2 accepts the tagged routes
+    NodeRecord r = router("r", 1);
+    NodeRecord r2 = router("r2", 1);
+    session(r, r2);
+    external(r, "100.0.0.1", 1);
+    reflector(r, 7);
+    reflector(r2, 8);
+    outsideClient(r, "100.0.0.1");
+    export(r, r2, TAG);
+    assertFalse(noTagAt(build(), r2));
   }
 
   @Test

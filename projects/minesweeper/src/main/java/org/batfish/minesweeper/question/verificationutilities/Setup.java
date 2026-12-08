@@ -5,7 +5,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.batfish.datamodel.BgpPeerConfig;
+import org.batfish.datamodel.BgpActivePeerConfig;
 import org.batfish.datamodel.BgpProcess;
 import org.batfish.datamodel.BgpRoute;
 import org.batfish.datamodel.Bgpv4Route;
@@ -14,6 +14,7 @@ import org.batfish.datamodel.Ip;
 import org.batfish.datamodel.OriginMechanism;
 import org.batfish.datamodel.ReceivedFromSelf;
 import org.batfish.datamodel.RoutingProtocol;
+import org.batfish.datamodel.bgp.Ipv4UnicastAddressFamily;
 import org.batfish.datamodel.routing_policy.RoutingPolicy;
 import org.batfish.datamodel.table.ColumnMetadata;
 import org.batfish.datamodel.table.TableMetadata;
@@ -23,6 +24,7 @@ import org.batfish.minesweeper.ConfigAtomicPredicates;
 import org.batfish.minesweeper.communities.CommunityMatchExprVarCollector;
 import org.batfish.minesweeper.question.searchroutepolicies.RegexConstraint;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -92,18 +94,87 @@ public class Setup {
         loopTracking(configAndPolicies.keySet()));
   }
 
+  /// The given configs that have a BGP process in their default VRF
+  private static List<Configuration> bgpConfigs(Collection<Configuration> configs) {
+    List<Configuration> withBgp = new ArrayList<>();
+    for (Configuration config : configs) {
+      if (config.getDefaultVrf() != null && config.getDefaultVrf().getBgpProcess() != null) {
+        withBgp.add(config);
+      }
+    }
+    return withBgp;
+  }
+
+  /// For each IP address that belongs to one of the configs, the indices of those configs: their
+  /// BGP router IDs, the local addresses of their BGP sessions, and their interfaces' addresses. A
+  /// BGP neighbor at one of these is in the network. (NetworkInfo identifies a session's sender by
+  /// its router ID or session address.)
+  private static Map<Ip, Set<Integer>> configsByIp(List<Configuration> configs) {
+    Map<Ip, Set<Integer>> owners = new HashMap<>();
+    for (int i = 0; i < configs.size(); i++) {
+      int index = i;
+      Configuration config = configs.get(i);
+      BgpProcess process = config.getDefaultVrf().getBgpProcess();
+      Set<Ip> ips = new HashSet<>();
+      config
+          .getAllInterfaces()
+          .values()
+          .forEach(intf -> intf.getAllConcreteAddresses().forEach(a -> ips.add(a.getIp())));
+      if (process.getRouterId() != null) {
+        ips.add(process.getRouterId());
+      }
+      process.getActiveNeighbors().values().stream()
+          .map(BgpActivePeerConfig::getLocalIp)
+          .filter(ip -> ip != null)
+          .forEach(ips::add);
+      ips.forEach(ip -> owners.computeIfAbsent(ip, k -> new HashSet<>()).add(index));
+    }
+    return owners;
+  }
+
+  /// The representative of the index's group in the union-find forest
+  private static int find(int[] parent, int index) {
+    int i = index;
+    while (parent[i] != i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  }
+
   /// The BGP loop-prevention state that symbolic routes track for the given configs:
   ///
   /// - every local AS and confederation AS number configured on a BGP session, since a receiver's
   ///   AS-path loop check looks for the AS it uses on the session, which is one of these;
   /// - every local AS configured on a session of a router in a confederation, which is the member
   ///   AS that the router adds as a confederation segment;
-  /// - every cluster ID of a BGP process that has a route-reflector client. A router adds a cluster
-  ///   ID to a route only when it reflects the route, which needs a client, so the cluster IDs of
-  ///   other routers are never in a route's cluster list as far as the model knows;
-  /// - every BGP process's router ID, which its originator check looks for, if some process has a
-  ///   route-reflector client. Without reflection a route never comes back over iBGP to the router
-  ///   that injected it.
+  /// - the cluster IDs and router IDs that the cluster-list and originator checks may need, which
+  ///   are described below.
+  ///
+  /// Both checks are made only on routes received over iBGP, and both kinds of state are reset when
+  /// a route crosses eBGP: its cluster list is cleared and its originator becomes the sender (see
+  /// BgpSteps.send). So the routers are split into groups connected by iBGP sessions (and
+  /// route-reflection sessions) within the network, and the state that matters in one group is set
+  /// within it, or on a route entering the network. In each group:
+  ///
+  /// - If some router in the group has a route-reflector client in the network (one whose address
+  ///   belongs to one of the configs), routes can be reflected along chains of routers in the group
+  ///   and come back to any of them. Then the cluster IDs of the group's reflectors (routers with a
+  ///   client) are tracked, and the router IDs of all its routers.
+  /// - Otherwise every reflector's clients are outside the network. A route that a reflector R tags
+  ///   with its cluster ID either goes to one of those clients, leaving the network, or comes from
+  ///   one of them and goes to a peer in the network that is not R's client. That peer passes it on
+  ///   over iBGP only by reflecting it, and routes from a non-client are reflected only to clients,
+  ///   which are all outside. So the cluster ID is checked in the network only by that peer, and
+  ///   matters only if the peer uses it too, as redundant reflectors sharing a cluster ID do: only
+  ///   the cluster IDs that a reflector shares with another router in the group are tracked. For
+  ///   the same reason a route that a router injects into iBGP never comes back to it over iBGP, so
+  ///   the group's router IDs are not tracked. In particular, nothing is tracked for a group without
+  ///   reflectors.
+  ///
+  /// Leaving this state out where it cannot be used matters for networks whose reflectors serve
+  /// only hosts outside the snapshot, such as monitoring hosts: otherwise every symbolic route and
+  /// care set (see Infer.useCareSets) carries a variable per cluster ID and the router IDs.
   ///
   /// The loop-prevention excuses only ever allow routes for which this state is set, so state that
   /// nothing in the model sets cannot change a verdict: it can only be set on a route entering the
@@ -115,47 +186,111 @@ public class Setup {
   /// it would drop those routes, and the cluster ID or router ID would have to be tracked even if
   /// nothing in the network sets it. Otherwise the excuse is lost. That cannot make the analysis
   /// unsound, since pruning only ever removes excuses, but it can add false positives.
+  ///
+  /// Like NetworkInfo, this considers only the active neighbors of the default VRFs' processes.
   private static BgpLoopTracking loopTracking(Collection<Configuration> configs) {
     Set<Long> ases = new TreeSet<>();
     Set<Long> confedAses = new TreeSet<>();
-    Set<Long> clusterIds = new TreeSet<>();
-    Set<Ip> routerIds = new TreeSet<>();
-    boolean reflection = false;
-    for (Configuration config : configs) {
-      if (config.getDefaultVrf() == null || config.getDefaultVrf().getBgpProcess() == null) {
-        continue;
-      }
-      BgpProcess process = config.getDefaultVrf().getBgpProcess();
-      for (BgpPeerConfig peer : process.getActiveNeighbors().values()) {
-        if (peer.getLocalAs() != null) {
-          ases.add(peer.getLocalAs());
+    List<Configuration> withBgp = bgpConfigs(configs);
+    Map<Ip, Set<Integer>> owners = configsByIp(withBgp);
+    List<BgpProcess> processes =
+        withBgp.stream().map(c -> c.getDefaultVrf().getBgpProcess()).toList();
+    int n = processes.size();
+    int[] parent = new int[n];
+    boolean[] isReflector = new boolean[n];
+    boolean[] hasClientInNetwork = new boolean[n];
+    for (int i = 0; i < n; i++) {
+      parent[i] = i;
+    }
+    for (int i = 0; i < n; i++) {
+      for (Map.Entry<Ip, BgpActivePeerConfig> neighbor :
+          processes.get(i).getActiveNeighbors().entrySet()) {
+        BgpActivePeerConfig peer = neighbor.getValue();
+        Long localAs = peer.getLocalAs();
+        Long confederationAs = peer.getConfederationAsn();
+        if (localAs != null) {
+          ases.add(localAs);
         }
-        if (peer.getConfederationAsn() != null) {
-          ases.add(peer.getConfederationAsn());
-          if (peer.getLocalAs() != null) {
-            confedAses.add(peer.getLocalAs());
+        if (confederationAs != null) {
+          ases.add(confederationAs);
+          if (localAs != null) {
+            confedAses.add(localAs);
+          }
+        }
+        Ipv4UnicastAddressFamily unicast = peer.getIpv4UnicastAddressFamily();
+        boolean client = unicast != null && unicast.getRouteReflectorClient();
+        Set<Integer> neighbors = owners.getOrDefault(neighbor.getKey(), Set.of());
+        if (client) {
+          isReflector[i] = true;
+          hasClientInNetwork[i] |= !neighbors.isEmpty();
+        }
+        // as in NetworkInfo, a session is iBGP unless the local AS is known and the remote ASes
+        // do not include it; a session across a confederation's border with the confederation's
+        // AS number is iBGP too, so it counts as well
+        boolean ibgp =
+            localAs == null
+                || peer.getRemoteAsns().contains(localAs)
+                || (confederationAs != null && peer.getRemoteAsns().contains(confederationAs));
+        if (ibgp || client) {
+          for (int j : neighbors) {
+            parent[find(parent, i)] = find(parent, j);
           }
         }
       }
-      boolean hasClient =
-          process.getActiveNeighbors().values().stream()
-              .anyMatch(
-                  peer ->
-                      peer.getIpv4UnicastAddressFamily() != null
-                          && peer.getIpv4UnicastAddressFamily().getRouteReflectorClient());
-      if (hasClient) {
-        reflection = true;
-        clusterIds.addAll(process.getClusterIds());
-      }
-      if (process.getRouterId() != null) {
-        routerIds.add(process.getRouterId());
+    }
+    // each group's processes, and whether some router in it has a client in the network
+    Map<Integer, List<Integer>> groups = new HashMap<>();
+    Set<Integer> reflectingGroups = new HashSet<>();
+    for (int i = 0; i < n; i++) {
+      int root = find(parent, i);
+      groups.computeIfAbsent(root, k -> new ArrayList<>()).add(i);
+      if (hasClientInNetwork[i]) {
+        reflectingGroups.add(root);
       }
     }
+    Set<Long> clusterIds = new TreeSet<>();
+    Set<Ip> routerIds = new TreeSet<>();
+    groups.forEach(
+        (root, members) -> {
+          if (reflectingGroups.contains(root)) {
+            for (int i : members) {
+              BgpProcess process = processes.get(i);
+              if (isReflector[i]) {
+                clusterIds.addAll(process.getClusterIds());
+              }
+              if (process.getRouterId() != null) {
+                routerIds.add(process.getRouterId());
+              }
+            }
+          } else {
+            // the cluster IDs used by at least two of the group's processes
+            Set<Long> seen = new HashSet<>();
+            Set<Long> shared = new HashSet<>();
+            members.forEach(
+                i ->
+                    processes
+                        .get(i)
+                        .getClusterIds()
+                        .forEach(
+                            id -> {
+                              if (!seen.add(id)) {
+                                shared.add(id);
+                              }
+                            }));
+            members.stream()
+                .filter(i -> isReflector[i])
+                .forEach(
+                    i ->
+                        processes.get(i).getClusterIds().stream()
+                            .filter(shared::contains)
+                            .forEach(clusterIds::add));
+          }
+        });
     return new BgpLoopTracking(
         ImmutableList.copyOf(ases),
         ImmutableList.copyOf(confedAses),
         ImmutableList.copyOf(clusterIds),
-        reflection ? ImmutableList.copyOf(routerIds) : ImmutableList.of());
+        ImmutableList.copyOf(routerIds));
   }
 
   /// This function takes the provided invariants and builds them in the context of the current
